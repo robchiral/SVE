@@ -1,0 +1,70 @@
+# macOS / editor noise
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Local data and generated ClinVar pipeline outputs
+clinvar/outputs/
+clinvar/inputs/clinvar.vcf
+clinvar/inputs/*.vcf.gz
+clinvar/inputs/*.tbi
+
+# Local cohort data, model artifacts, and generated reports
+msm/
+aou/
+variants/
+ml/
+msdw_msm_aou/msm/
+msdw_msm_aou/aou/
+msdw_msm_aou/variants/
+msdw_msm_aou/data/
+msdw_msm_aou/resources/
+msdw_msm_aou/results/
+msdw_msm_aou/ml/
+msdw_msm_aou/msdw/final/
+msdw_msm_aou/msdw/cleaned/
+msdw_msm_aou/msdw/labs/
+msdw_msm_aou/msdw/cci_dx/
+msdw_msm_aou/msdw/results/
+
+# Large analysis file formats generated or kept locally
+*.parquet
+*.feather
+*.pkl
+*.pickle
+*.joblib
+*.vcf
+*.vcf.gz
+*.bcf
+*.bed
+*.bim
+*.fam
+*.pgen
+*.pvar
+*.psam
+*.traw
