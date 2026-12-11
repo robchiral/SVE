@@ -1,6 +1,5 @@
 import re
 import sys
-import textwrap
 import warnings
 from pathlib import Path
 
@@ -8,10 +7,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
@@ -20,24 +15,17 @@ from statsmodels.tools.sm_exceptions import PerfectSeparationError
 
 from config import TARGET_DISEASES
 from utils import (
-    PUBLICATION_COLORS,
     apply_display_names,
-    apply_publication_style,
-    compact_legend_kwargs,
     condition_sort_key,
-    display_condition_name,
     fill_missing_cci,
     find_prediction_file,
-    forest_disease_order,
     format_count_column,
     format_estimate_ci_column,
     format_p_column,
     get_non_ml_covariates,
     load_case_control_outcomes,
     random_effects_meta_analysis,
-    report_plot_path,
     report_table_path,
-    save_figure,
     zscore_series,
 )
 
@@ -49,7 +37,6 @@ PROCEDURE_EVENTS_PATH = (
 
 OUTPUT_CSV = report_table_path("07_procedure_severity_associations.csv")
 OBSOLETE_COUNTS_CSV = report_table_path("07_procedure_severity_cohort_counts.csv")
-OUTPUT_PLOT = report_plot_path("07_procedure_severity_associations.png")
 
 MIN_N = 30
 MIN_POSITIVE_N = 10
@@ -211,10 +198,6 @@ SUBSET_LABELS = {
     "cases": "Cases",
     "all_controls": "Controls",
 }
-SUBSET_COLORS = {
-    "cases": PUBLICATION_COLORS["case"],
-    "all_controls": PUBLICATION_COLORS["control"],
-}
 SUBSET_SELECTORS = {
     "cases": lambda df: df[df["status"] == 1].copy(),
     "all_controls": lambda df: df[df["status"] == 0].copy(),
@@ -230,8 +213,6 @@ STATUS_LABELS = {
     "skipped_procedure_positive_below_minimum": f"Skipped: procedure n < {MIN_POSITIVE_N}",
     "skipped_procedure_negative_below_minimum": f"Skipped: no-procedure n < {MIN_NEGATIVE_N}",
 }
-
-apply_publication_style()
 
 
 def _normalize_condition(value: str) -> str:
@@ -545,109 +526,6 @@ def run_analysis() -> pd.DataFrame:
     return results_df.reindex(columns=RESULT_COLUMNS)
 
 
-def plot_forest(results_df: pd.DataFrame, output_path: Path) -> None:
-    plot_df = results_df[
-        results_df["model_status"].isin(["fit", "meta_analysis"])
-        & results_df["odds_ratio"].notna()
-    ].copy()
-    if plot_df.empty:
-        return
-
-    available_by_subset = [
-        set(plot_df.loc[plot_df["subset"] == subset, "Condition"])
-        for subset in SUBSET_ORDER
-    ]
-    shared_conditions = set.intersection(*available_by_subset) if available_by_subset else set()
-    plot_df = plot_df[plot_df["Condition"].isin(shared_conditions)].copy()
-    if plot_df.empty:
-        return
-
-    disease_order = forest_disease_order(plot_df["Condition"].unique())
-    y_base = np.arange(len(disease_order))
-    offsets = {
-        subset: np.linspace(0.14, -0.14, len(SUBSET_ORDER))[idx]
-        for idx, subset in enumerate(SUBSET_ORDER)
-    }
-
-    fig_height = max(3.8, 0.52 * len(disease_order))
-    fig, ax = plt.subplots(figsize=(9.5, fig_height))
-    for subset in SUBSET_ORDER:
-        subset_df = plot_df[plot_df["subset"] == subset].set_index("Condition")
-        values = []
-        lowers = []
-        uppers = []
-        for condition in disease_order:
-            if condition in subset_df.index:
-                row = subset_df.loc[condition]
-                values.append(float(row["odds_ratio"]))
-                lowers.append(float(row["or_ci_lower"]))
-                uppers.append(float(row["or_ci_upper"]))
-            else:
-                values.append(np.nan)
-                lowers.append(np.nan)
-                uppers.append(np.nan)
-
-        value_arr = np.array(values, dtype=float)
-        low_arr = np.array(lowers, dtype=float)
-        up_arr = np.array(uppers, dtype=float)
-        ax.errorbar(
-            value_arr,
-            y_base + offsets[subset],
-            xerr=np.vstack([value_arr - low_arr, up_arr - value_arr]),
-            fmt="o",
-            color=SUBSET_COLORS[subset],
-            ecolor=SUBSET_COLORS[subset],
-            elinewidth=1.3,
-            capsize=0,
-            label=SUBSET_LABELS[subset],
-        )
-
-        for j, condition in enumerate(disease_order):
-            if condition in subset_df.index:
-                row = subset_df.loc[condition]
-                adjusted_p = (
-                    row["bonferroni_p_value"]
-                    if "bonferroni_p_value" in row.index
-                    else np.nan
-                )
-                if (
-                    pd.notna(adjusted_p)
-                    and adjusted_p < 0.05
-                    and pd.notna(row["or_ci_upper"])
-                ):
-                    ax.annotate(
-                        "*",
-                        xy=(row["or_ci_upper"], j + offsets[subset]),
-                        xytext=(2, 0),
-                        textcoords="offset points",
-                        color=SUBSET_COLORS[subset],
-                        va="center",
-                        ha="left",
-                    )
-
-    label_rows = plot_df.drop_duplicates(subset=["Condition"]).set_index("Condition")
-    ax.axvline(1, color="black", linestyle="--", linewidth=1)
-    ax.set_xlabel("Odds ratio per 1-SD higher predicted expressivity (95% CI)")
-    ax.set_yticks(y_base)
-    ax.set_yticklabels(
-        [
-            _format_disease_proxy_label(
-                condition,
-                label_rows.loc[condition] if condition in label_rows.index else None,
-            )
-            for condition in disease_order
-        ],
-    )
-    ax.tick_params(axis="y", pad=4)
-    ax.grid(axis="x", linestyle="--", alpha=0.3)
-    ax.legend(
-        **compact_legend_kwargs(loc="upper right"),
-    )
-    fig.tight_layout()
-    save_figure(fig, output_path, dpi=300)
-    plt.close(fig)
-
-
 def format_results_table(results_df: pd.DataFrame) -> pd.DataFrame:
     export_df = apply_display_names(results_df, {"Condition": "condition", "subset": "subset"})
     meta_mask = export_df["Condition"] == "Meta-analysis"
@@ -711,11 +589,9 @@ def main() -> None:
     format_results_table(results_df).to_csv(OUTPUT_CSV, index=False)
     if OBSOLETE_COUNTS_CSV.exists():
         OBSOLETE_COUNTS_CSV.unlink()
-    plot_forest(results_df, OUTPUT_PLOT)
     n_fit = int((results_df["model_status"] == "fit").sum())
     n_meta = int((results_df["model_status"] == "meta_analysis").sum())
     print(f"Wrote association results to {OUTPUT_CSV}")
-    print(f"Wrote forest plot to {OUTPUT_PLOT}")
     print(f"Fit {n_fit} disease-specific models and {n_meta} meta-analysis models.")
 
 

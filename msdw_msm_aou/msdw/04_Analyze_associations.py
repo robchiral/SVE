@@ -12,9 +12,7 @@ from config import TARGET_DISEASES
 from utils import (
     add_fdr_columns,
     apply_display_names,
-    apply_publication_style,
     condition_sort_key,
-    display_lab_name,
     find_prediction_file,
     format_count_column,
     format_estimate_ci_column,
@@ -25,13 +23,9 @@ from utils import (
     load_disease_lab,
     load_non_ml_labs,
     rename_publication_columns,
-    report_plot_path,
     report_table_path,
-    plot_regression_associations,
     zscore_series,
 )
-
-apply_publication_style()
 
 COVARIATES = ["age", "is_female", "cci_comorbidity_only", "years_followed"]
 
@@ -224,16 +218,6 @@ def main():
         export_df.to_csv(output_path, index=False)
         print(f"\nResults saved to {output_path}")
         print(results_df.head())
-
-        results_for_plot = results_df.copy()
-        results_for_plot["Lab_Label"] = results_for_plot.apply(
-            lambda row: f"{display_lab_name(row['Lab'])} ({row['Aggregation']})", axis=1
-        )
-
-        subset_original = results_for_plot[results_for_plot["Predictor"].isin(["ML_Prediction", "overall_pct"])]
-        if not subset_original.empty:
-            plot_regression_associations(subset_original, report_plot_path("04_lab_associations_plot.png"))
-
     else:
         print("\nNo association results generated.")
 

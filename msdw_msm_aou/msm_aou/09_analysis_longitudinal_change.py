@@ -1,9 +1,6 @@
 import sys
 from pathlib import Path
 
-import matplotlib as mpl
-mpl.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
@@ -16,11 +13,8 @@ if (_REPO_ROOT / "config.py").is_file() and str(_REPO_ROOT) not in sys.path:
 from config import parse_dataset_arg
 from utils import (
     add_fdr_columns,
-    apply_publication_style,
-    compact_legend_kwargs,
     condition_sort_key,
     display_condition_name,
-    forest_disease_order,
     display_metric_name,
     format_count_column,
     format_count_column_masked,
@@ -29,7 +23,6 @@ from utils import (
     format_p_column,
     fill_missing_cci,
     random_effects_meta_analysis,
-    save_figure,
     zscore_series,
 )
 
@@ -47,21 +40,15 @@ INPUT_PATH = CFG["ml_input"]
 PHENOTYPES = CFG["phenotypes"]
 DEMOG_PATH = CFG["demog"]
 OUTPUT_CSV = CFG["out_09_csv"]
-OUTPUT_PLOT = CFG["out_09_plot"]
 
 MIN_N = 10
 SUBSET_ORDER = ["plp_carrier", "noncarrier"]
+DIFF_SUBSET = "carrier_vs_noncarrier_diff"
+EXPORT_SUBSET_ORDER = ["plp_carrier", "noncarrier", DIFF_SUBSET]
 SUBSET_LABELS = {
     "plp_carrier": "P/LP/pLOF carriers",
     "noncarrier": "Noncarriers",
-}
-SUBSET_COLORS = {
-    "plp_carrier": mpl.rcParamsDefault["axes.prop_cycle"].by_key()["color"][0],
-    "noncarrier": mpl.rcParamsDefault["axes.prop_cycle"].by_key()["color"][1],
-}
-SUBSET_OFFSETS = {
-    "plp_carrier": 0.12,
-    "noncarrier": -0.12,
+    DIFF_SUBSET: "P/LP/pLOF vs noncarrier (diff)",
 }
 HPO_ID_ONLY = {
     "brugada syndrome",
@@ -79,8 +66,6 @@ RAW_UTIL_COL_CANDIDATES = [
     "rvu_per_year",
 ]
 METRIC_PANEL_ORDER = ["ml_prediction", "overall_pct"]
-
-apply_publication_style()
 
 
 def load_genetic_subsets() -> pd.DataFrame:
@@ -381,6 +366,47 @@ def adjusted_disease_metric(df_sub: pd.DataFrame, curr_col: str, old_col: str) -
             "adjusted_ci_upper": ci_upper,
             "adjusted_p_value": p_value,
         }
+
+    # Formal carrier-minus-noncarrier difference in longitudinal change (unadjusted + adjusted)
+    unadj_X = sm.add_constant(X[["subset_plp_carrier"]], has_constant="add").astype(float)
+    unadj_model = sm.OLS(y, unadj_X).fit()
+    unadj_est = float(unadj_model.params["subset_plp_carrier"])
+    unadj_se = float(unadj_model.bse["subset_plp_carrier"])
+    unadj_df = unadj_model.df_resid
+    if np.isfinite(unadj_se) and unadj_se > 0 and unadj_df > 0:
+        t_u = stats.t.ppf(0.975, df=unadj_df)
+        unadj_lo = unadj_est - t_u * unadj_se
+        unadj_hi = unadj_est + t_u * unadj_se
+        unadj_p = float(unadj_model.pvalues["subset_plp_carrier"])
+    else:
+        unadj_lo, unadj_hi, unadj_p = float("nan"), float("nan"), float("nan")
+
+    diff_est = float(model.params["subset_plp_carrier"])
+    diff_se = float(model.bse["subset_plp_carrier"])
+    if np.isfinite(diff_se) and diff_se > 0 and df_resid > 0:
+        diff_lo = diff_est - t_crit * diff_se
+        diff_hi = diff_est + t_crit * diff_se
+        diff_p = float(model.pvalues["subset_plp_carrier"])
+    else:
+        diff_lo, diff_hi, diff_p = float("nan"), float("nan"), float("nan")
+    rows[DIFF_SUBSET] = {
+        "n": int(len(y)),
+        "mean_old": float("nan"),
+        "mean_new": float("nan"),
+        "mean_delta": unadj_est,
+        "sd_delta": float("nan"),
+        "median_delta": float("nan"),
+        "relative_change_pct": float("nan"),
+        "std_error": unadj_se,
+        "ci_lower": unadj_lo,
+        "ci_upper": unadj_hi,
+        "p_value": unadj_p,
+        "adjusted_mean_delta": diff_est,
+        "adjusted_std_error": diff_se,
+        "adjusted_ci_lower": diff_lo,
+        "adjusted_ci_upper": diff_hi,
+        "adjusted_p_value": diff_p,
+    }
     return rows
 
 
@@ -465,7 +491,7 @@ def pooled_adjusted_summary(per_disease: pd.DataFrame) -> dict | None:
 def compute_results(df: pd.DataFrame, metric_pairs: list[tuple[str, str]]) -> pd.DataFrame:
     rows: list[dict] = []
     for curr_col, old_col in metric_pairs:
-        per_disease_by_subset: dict[str, list[dict]] = {subset: [] for subset in SUBSET_ORDER}
+        per_disease_by_subset: dict[str, list[dict]] = {subset: [] for subset in EXPORT_SUBSET_ORDER}
         for condition, condition_df in df.groupby("Condition", dropna=False, sort=False):
             adjusted_rows = adjusted_disease_metric(condition_df, curr_col, old_col)
             condition_rows: list[dict] = []
@@ -486,6 +512,14 @@ def compute_results(df: pd.DataFrame, metric_pairs: list[tuple[str, str]]) -> pd
 
             if not any(row["subset"] == "plp_carrier" for row in condition_rows):
                 continue
+            if DIFF_SUBSET in adjusted_rows:
+                diff_row = dict(adjusted_rows[DIFF_SUBSET])
+                diff_row.update({
+                    "Condition": condition,
+                    "Metric": curr_col,
+                    "subset": DIFF_SUBSET,
+                })
+                condition_rows.append(diff_row)
             for stats_row in condition_rows:
                 per_disease_by_subset[stats_row["subset"]].append(stats_row)
                 rows.append(stats_row)
@@ -537,7 +571,7 @@ def write_table(results: pd.DataFrame, output_path: Path) -> None:
     out = results.copy()
 
     metric_order = {name: i for i, name in enumerate(METRIC_PANEL_ORDER)}
-    subset_order = {name: i for i, name in enumerate(SUBSET_ORDER)}
+    subset_order = {name: i for i, name in enumerate(EXPORT_SUBSET_ORDER)}
     out["_metric_order"] = out["Metric"].map(lambda m: metric_order.get(m, len(metric_order)))
     out["_subset_order"] = out["subset"].map(lambda s: subset_order.get(s, len(subset_order)))
     out["_condition_order"] = out["Condition"].map(
@@ -623,102 +657,6 @@ def write_table(results: pd.DataFrame, output_path: Path) -> None:
     print(f"Wrote table to {output_path}")
 
 
-def plot_results(results: pd.DataFrame, metric_pairs: list[tuple[str, str]], output_path: Path) -> None:
-    panels = [curr for curr, _ in metric_pairs if curr in results["Metric"].unique()]
-    if not panels:
-        print("No panels to plot.")
-        return
-
-    # Build per-panel ordered disease lists: sorted by per-disease mean_delta desc, meta-analysis on top.
-    panel_specs: list[tuple[str, pd.DataFrame, list[str]]] = []
-    max_rows = 0
-    for metric in panels:
-        sub = results[results["Metric"] == metric].copy()
-        order = forest_disease_order(sub["Condition"].unique())
-        panel_specs.append((metric, sub, order))
-        max_rows = max(max_rows, len(order))
-
-    # Build a unified disease order across all panels so y-axis can be shared.
-    all_conditions: set = set()
-    for _, sub, _ in panel_specs:
-        all_conditions.update(sub["Condition"].unique())
-    global_order = forest_disease_order(all_conditions)
-    global_y_pos = np.arange(len(global_order))
-    global_y_labels = [
-        "Meta-analysis" if c == "ALL" else display_condition_name(c)
-        for c in global_order
-    ]
-
-    n_panels = len(panel_specs)
-    ncols = min(3, n_panels)
-    nrows = (n_panels + ncols - 1) // ncols
-    fig_height = max(3.5, 0.38 * len(global_order)) * nrows
-    fig_width = max(7.0, 6.0 * ncols)
-    fig, axes_grid = plt.subplots(nrows, ncols, figsize=(fig_width, fig_height), sharex=False, sharey=True)
-    axes = np.atleast_1d(axes_grid).flatten()
-
-    for ax, (metric, sub, _) in zip(axes, panel_specs):
-        labeled_subsets: set[str] = set()
-        for subset_name in SUBSET_ORDER:
-            subset_df = sub[sub["subset"] == subset_name].set_index("Condition")
-            for i, condition in enumerate(global_order):
-                if condition not in subset_df.index:
-                    continue
-                row = subset_df.loc[condition]
-                coef = row.get("adjusted_mean_delta", np.nan)
-                low = row.get("adjusted_ci_lower", np.nan)
-                high = row.get("adjusted_ci_upper", np.nan)
-                if not np.isfinite(coef):
-                    coef = row["mean_delta"]
-                    low = row["ci_lower"]
-                    high = row["ci_upper"]
-                xerr = [[coef - low], [high - coef]] if np.isfinite(low) and np.isfinite(high) else None
-                y_pos = i + SUBSET_OFFSETS[subset_name]
-                ax.errorbar(
-                    coef,
-                    y_pos,
-                    xerr=xerr,
-                    fmt="o",
-                    color=SUBSET_COLORS[subset_name],
-                    ecolor=SUBSET_COLORS[subset_name],
-                    elinewidth=1.3,
-                    capsize=0,
-                    label=SUBSET_LABELS[subset_name] if subset_name not in labeled_subsets else None,
-                )
-                labeled_subsets.add(subset_name)
-                qval = row.get("adjusted_q_value", np.nan)
-                if pd.notna(qval) and qval < 0.05 and np.isfinite(high):
-                    ax.annotate(
-                        '*',
-                        xy=(high, y_pos),
-                        xytext=(2, 0),
-                        textcoords='offset points',
-                        color=SUBSET_COLORS[subset_name],
-                        va='center',
-                        ha='left',
-                        fontsize=11,
-                    )
-
-        ax.axvline(0, color="black", linestyle="--", linewidth=0.8)
-        ax.set_yticks(global_y_pos)
-        ax.set_yticklabels(global_y_labels)
-        label = display_metric_name(metric)
-        ax.set_xlabel("Adjusted mean change (95% CI)")
-        ax.set_title(label)
-        ax.grid(axis="x", linestyle="--", alpha=0.3)
-        handles, labels = ax.get_legend_handles_labels()
-        if handles:
-            ax.legend(handles, labels, **compact_legend_kwargs(loc="best"))
-
-    for j in range(n_panels, len(axes)):
-        axes[j].axis("off")
-
-    fig.tight_layout()
-    save_figure(fig, output_path)
-    plt.close(fig)
-    print(f"Wrote plot to {output_path}")
-
-
 def main() -> None:
     df, metric_pairs = build_merged_frame()
     if not metric_pairs:
@@ -731,7 +669,6 @@ def main() -> None:
         return
 
     write_table(results, OUTPUT_CSV)
-    plot_results(results, metric_pairs, OUTPUT_PLOT)
 
 
 if __name__ == "__main__":

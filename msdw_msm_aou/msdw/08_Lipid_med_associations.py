@@ -5,24 +5,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 
 from utils import (
-    apply_publication_style,
     display_condition_name,
     find_prediction_file,
     format_p_value,
     get_non_ml_covariates,
     load_case_control_outcomes,
-    report_plot_path,
     report_table_path,
-    save_figure,
     zscore_series,
 )
 
@@ -34,7 +27,6 @@ ALL_TIME_LABS_PATH = _REPO_ROOT / "msdw" / "labs" / "all_time" / "all_time_clean
 OUTPUT_ASSOC_CSV = report_table_path("08_lipid_med_associations.csv")
 OUTPUT_JOINT_CSV = report_table_path("08_lipid_med_joint_ldl_associations.csv")
 OUTPUT_PUBLICATION_CSV = report_table_path("08_lipid_med_associations_publication.csv")
-OUTPUT_PLOT = report_plot_path("08_lipid_med_associations.png")
 
 MIN_N = 30
 MIN_POSITIVE_N = 10
@@ -61,8 +53,6 @@ PREDICTORS = {
 }
 EXPRESSIVITY_PREDICTORS = ["Predicted", "overall_pct"]
 LDL_PREDICTORS = ["recent_ldl_chol", "max_ldl_chol"]
-
-apply_publication_style()
 
 
 def load_analysis_frame() -> pd.DataFrame:
@@ -301,75 +291,6 @@ def make_publication_table(assoc_df: pd.DataFrame) -> pd.DataFrame:
     return table[columns]
 
 
-def plot_associations(assoc_df: pd.DataFrame) -> None:
-    if assoc_df.empty:
-        return
-
-    metric_order = [metric for metric in LIPID_METRICS if metric in set(assoc_df["lipid_metric"])]
-    predictor_grid = [
-        ["Predicted", "overall_pct"],
-        ["recent_ldl_chol", "max_ldl_chol"],
-    ]
-    fig, axes = plt.subplots(
-        len(predictor_grid),
-        len(predictor_grid[0]),
-        figsize=(10.5, max(7.2, 0.90 * len(metric_order))),
-        sharey=True,
-    )
-    axes = np.asarray(axes)
-    y_base = np.arange(len(metric_order))
-
-    for row_idx, predictor_row in enumerate(predictor_grid):
-        for col_idx, predictor in enumerate(predictor_row):
-            ax = axes[row_idx, col_idx]
-            predictor_label = PREDICTORS[predictor]
-            plot_df = assoc_df[assoc_df["predictor"] == predictor].set_index("lipid_metric")
-            coefs = []
-            lows = []
-            highs = []
-            for metric in metric_order:
-                if metric in plot_df.index:
-                    row = plot_df.loc[metric]
-                    coefs.append(row["coef"])
-                    lows.append(row["ci_lower"])
-                    highs.append(row["ci_upper"])
-                else:
-                    coefs.append(np.nan)
-                    lows.append(np.nan)
-                    highs.append(np.nan)
-            coef_arr = np.array(coefs, dtype=float)
-            low_arr = np.array(lows, dtype=float)
-            high_arr = np.array(highs, dtype=float)
-            xerr = np.vstack([coef_arr - low_arr, high_arr - coef_arr])
-            ax.errorbar(
-                coef_arr,
-                y_base,
-                xerr=xerr,
-                fmt="o",
-                color="#4c72b0",
-                ecolor="#4c72b0",
-                elinewidth=1.3,
-                capsize=0,
-            )
-
-            ax.axvline(0, color="black", linestyle="--", linewidth=1)
-            ax.set_title(predictor_label)
-            if row_idx == len(predictor_grid) - 1:
-                ax.set_xlabel("Standardized β (95% CI)")
-            else:
-                ax.set_xlabel("")
-            ax.grid(axis="x", linestyle="--", alpha=0.3)
-            if col_idx == 0:
-                ax.set_yticks(y_base)
-                ax.set_yticklabels([LIPID_LABELS[metric] for metric in metric_order])
-            else:
-                ax.tick_params(labelleft=False)
-
-    fig.tight_layout()
-    save_figure(fig, OUTPUT_PLOT, dpi=300)
-    plt.close(fig)
-
-
 def main() -> None:
     df = load_analysis_frame()
     print(
@@ -385,12 +306,10 @@ def main() -> None:
     assoc_df.to_csv(OUTPUT_ASSOC_CSV, index=False)
     joint_df.to_csv(OUTPUT_JOINT_CSV, index=False)
     publication_df.to_csv(OUTPUT_PUBLICATION_CSV, index=False)
-    plot_associations(assoc_df)
 
     print(f"Wrote adjusted FH case associations to {OUTPUT_ASSOC_CSV}")
     print(f"Wrote joint FH case associations to {OUTPUT_JOINT_CSV}")
     print(f"Wrote publication FH case associations to {OUTPUT_PUBLICATION_CSV}")
-    print(f"Wrote plot to {OUTPUT_PLOT}")
 
 
 if __name__ == "__main__":

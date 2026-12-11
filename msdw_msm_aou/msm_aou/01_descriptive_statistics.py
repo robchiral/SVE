@@ -41,6 +41,31 @@ def _phenotype_summary(subset_df):
     }
 
 
+POOLED_LABEL = "All diseases (pooled)"
+
+
+def _pooled_row(subset_label, ids, demog):
+    """Summarize a set of unique participants without disease-specific burden columns.
+
+    Burden metrics are percentile-scaled within disease, so they are not poolable
+    across diseases and are left blank.
+    """
+    sub_demog = demog[demog[ID].isin(pd.Index(ids).unique())]
+    return {
+        "Disease": POOLED_LABEL,
+        "Subset": subset_label,
+        "n": len(sub_demog),
+        "Age": _fmt_median_iqr(sub_demog["age"].dropna(), decimals=1),
+        "Female (%)": (
+            f"{sub_demog['is_female'].mean() * 100:.1f}" if len(sub_demog) else ""
+        ),
+        "Years followed": _fmt_median_iqr(sub_demog["years_followed"].dropna(), decimals=1),
+        "HPO phenotype burden": "",
+        "Healthcare utilization burden": "",
+        "Composite burden": "",
+    }
+
+
 def generate_descriptive_table():
     print(f"\n--- {DATASET_LABEL} Descriptive Statistics Table ---")
 
@@ -65,6 +90,7 @@ def generate_descriptive_table():
     carriers = carriers.rename(columns={"DISEASE": "Condition"})
     carriers["PATHOGENICITY_CLASS"] = carriers["PATHOGENICITY_CLASS"].fillna("none").str.lower()
     plp = carriers.loc[carriers["PATHOGENICITY_CLASS"] == "plp", [ID, "Condition"]]
+    sequenced_ids = carriers[ID].unique()
 
     demog = pd.read_parquet(
         DEMOG_PATH,
@@ -73,6 +99,19 @@ def generate_descriptive_table():
     demog["is_female"] = (
         demog["gender"].astype(str).str.strip().str.upper().isin({"F", "FEMALE"})
     )
+
+    target_pheno = df_pheno[df_pheno["Condition"].isin(TARGET_DISEASES)]
+    target_plp = plp[plp["Condition"].isin(TARGET_DISEASES)]
+    pooled_rows = [
+        _pooled_row("Full analysis cohort", demog[ID], demog),
+        _pooled_row("Sequenced cohort", sequenced_ids, demog),
+        _pooled_row(
+            "Diagnosis code, any disease",
+            target_pheno.loc[target_pheno["status"] == 1, ID],
+            demog,
+        ),
+        _pooled_row("P/LP/pLOF carrier, any disease", target_plp[ID], demog),
+    ]
 
     rows = []
     for disease in sorted(TARGET_DISEASES, key=condition_sort_key):
@@ -113,6 +152,9 @@ def generate_descriptive_table():
 
     result_df = pd.DataFrame(rows)
     result_df = apply_display_names(result_df, {"Disease": "condition"})
+    result_df = pd.concat(
+        [pd.DataFrame(pooled_rows), result_df], ignore_index=True
+    )[result_df.columns]
 
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     result_df.to_csv(OUTPUT_CSV, index=False)

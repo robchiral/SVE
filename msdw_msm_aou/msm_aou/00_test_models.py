@@ -1,12 +1,8 @@
 import sys
 from pathlib import Path
 
-import matplotlib as mpl
-mpl.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 import xgboost as xgb
 from scipy.stats import rankdata, spearmanr
 from sklearn.metrics import roc_auc_score
@@ -15,17 +11,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if (_REPO_ROOT / "config.py").is_file() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from config import parse_dataset_arg
+from config import MSM_NONSPECIFIC_ICD10_DISEASES, parse_dataset_arg
 from utils import (
-    apply_publication_style,
     bootstrap_ci,
     condition_sort_key,
     display_condition_name,
-    forest_disease_order,
     format_count_column,
     format_count_column_masked,
     format_estimate_ci_column,
-    save_figure,
 )
 
 
@@ -50,11 +43,9 @@ STATUS_PATH = CFG["status"]
 PHENO_PATH = CFG["phenotypes"]
 MODELS_DIR = CFG["models_dir"]
 OUTPUT_RESULTS = CFG["out_00_results"]
-OUTPUT_PLOT = CFG["out_00_plot"]
 CARRIER_STATUS = CFG["carrier_status"]
 
 MIN_PERFORMANCE_CASES = 10
-PLOT_SUBSETS = {"dx"}
 SUBSET_ORDER = ["dx", "plp_dx"]
 SUBSET_LABELS = {
     "dx": "Diagnosis code",
@@ -194,6 +185,9 @@ def predict_for_disease(disease_dir: Path, df_input, df_pheno, df_carriers):
     subset_rows = []
     if TIMEPOINT == "old":
         subset_defs = []
+    elif CFG["name"] == "msm" and disease_name in MSM_NONSPECIFIC_ICD10_DISEASES:
+        print(f"  Skipping case-control performance evaluation for nonspecific MSM ICD-10: {disease_name}")
+        subset_defs = []
 
     for key, cases_mask in subset_defs:
         subset_mask = cases_mask | common_controls_mask
@@ -256,110 +250,6 @@ def predict_for_disease(disease_dir: Path, df_input, df_pheno, df_carriers):
     preds_df["prediction_pct"] = prediction_pct
 
     return subset_rows, preds_df
-
-
-def plot_performance(results: list[dict], output_path: Path) -> None:
-    apply_publication_style()
-
-    auroc_rows = []
-    spearman_rows = []
-    for row in results:
-        if row["Subset"] not in PLOT_SUBSETS or row["N_Cases"] < MIN_PERFORMANCE_CASES:
-            continue
-        disease = display_condition_name(row["Disease"])
-        subset = SUBSET_LABELS[row["Subset"]]
-        if pd.notna(row["AUROC"]):
-            auroc_rows.append({
-                "Disease": disease, "Subset": subset, 
-                "AUROC": row["AUROC"], 
-                "AUROC_Lo": row["AUROC_Lo"], 
-                "AUROC_Hi": row["AUROC_Hi"]
-            })
-        sp_val = row["Spearman_overall_pct"]
-        if pd.notna(sp_val):
-            spearman_rows.append({
-                "Disease": disease, "Subset": subset, 
-                "Spearman rho": sp_val,
-                "Case_Spearman_Lo": row["Spearman_overall_pct_Lo"],
-                "Case_Spearman_Hi": row["Spearman_overall_pct_Hi"]
-            })
-
-    auroc_df = pd.DataFrame(auroc_rows)
-    spearman_df = pd.DataFrame(spearman_rows)
-    if auroc_df.empty and spearman_df.empty:
-        return
-
-    all_diseases: set[str] = set()
-    for df_tmp in [auroc_df, spearman_df]:
-        if not df_tmp.empty:
-            all_diseases.update(df_tmp["Disease"].unique())
-    disease_order = forest_disease_order(all_diseases)
-
-    fig_height = max(4, 0.45 * len(disease_order))
-    fig, (ax_auroc, ax_sp) = plt.subplots(1, 2, figsize=(14, fig_height), sharey=True)
-
-    if not auroc_df.empty:
-        subsets = auroc_df["Subset"].unique().tolist()
-        n_subsets = len(subsets)
-        palette = sns.color_palette(n_colors=n_subsets)
-        labeled_subsets = set()
-        for j, disease in enumerate(disease_order):
-            for s_idx, subset in enumerate(subsets):
-                row = auroc_df[(auroc_df["Disease"] == disease) & (auroc_df["Subset"] == subset)]
-                if not row.empty:
-                    val = row["AUROC"].iloc[0]
-                    low = row["AUROC_Lo"].iloc[0]
-                    high = row["AUROC_Hi"].iloc[0]
-                    offset = 0 if n_subsets == 1 else 0.2 - (0.4 * s_idx / (n_subsets - 1))
-                    y_pos = j + offset
-                    if pd.notna(val) and pd.notna(low) and pd.notna(high):
-                        xerr = [[max(0.0, val - low)], [max(0.0, high - val)]]
-                        ax_auroc.errorbar(val, y_pos, xerr=xerr, fmt="o", color=palette[s_idx], markersize=6, capsize=0, elinewidth=1.3)
-                    elif pd.notna(val):
-                        ax_auroc.plot(val, y_pos, "o", color=palette[s_idx], markersize=6)
-        ax_auroc.axvline(0.5, color="black", linestyle="--", linewidth=1)
-        ax_auroc.set_yticks(range(len(disease_order)))
-        ax_auroc.set_yticklabels(disease_order)
-        ax_auroc.set_xlabel("AUROC")
-        ax_auroc.set_ylabel("")
-        ax_auroc.set_title("")
-        ax_auroc.grid(axis="x", linestyle="--", alpha=0.3)
-    else:
-        ax_auroc.axis("off")
-
-    if not spearman_df.empty:
-        subsets = spearman_df["Subset"].unique().tolist()
-        n_subsets = len(subsets)
-        palette = sns.color_palette(n_colors=n_subsets)
-        labeled_subsets = set()
-        for j, disease in enumerate(disease_order):
-            for s_idx, subset in enumerate(subsets):
-                row = spearman_df[(spearman_df["Disease"] == disease) & (spearman_df["Subset"] == subset)]
-                if not row.empty:
-                    val = row["Spearman rho"].iloc[0]
-                    low = row["Case_Spearman_Lo"].iloc[0]
-                    high = row["Case_Spearman_Hi"].iloc[0]
-                    offset = 0 if n_subsets == 1 else 0.2 - (0.4 * s_idx / (n_subsets - 1))
-                    y_pos = j + offset
-                    if pd.notna(val) and pd.notna(low) and pd.notna(high):
-                        xerr = [[max(0.0, val - low)], [max(0.0, high - val)]]
-                        ax_sp.errorbar(val, y_pos, xerr=xerr, fmt="o", color=palette[s_idx], markersize=6, capsize=0, elinewidth=1.3)
-                    elif pd.notna(val):
-                        ax_sp.plot(val, y_pos, "o", color=palette[s_idx], markersize=6)
-        ax_sp.axvline(0, color="black", linestyle="--", linewidth=1)
-        ax_sp.set_yticks(range(len(disease_order)))
-        ax_sp.set_yticklabels(disease_order)
-        ax_sp.set_xlabel("Composite burden Spearman ρ (cases only)")
-        ax_sp.set_ylabel("")
-        ax_sp.set_title("")
-        ax_sp.grid(axis="x", linestyle="--", alpha=0.3)
-    else:
-        ax_sp.axis("off")
-
-    fig.tight_layout()
-    save_figure(fig, output_path)
-    plt.close(fig)
-    print(f"Performance plot saved to {output_path}")
 
 
 def save_predictions(df_preds: pd.DataFrame, output_path: Path) -> None:
@@ -435,8 +325,6 @@ def main():
             df_res.to_csv(OUTPUT_RESULTS, index=False)
         print(f"\nResults saved to {OUTPUT_RESULTS}")
         print(df_res)
-
-        plot_performance(results, OUTPUT_PLOT)
     else:
         print("No results generated.")
 

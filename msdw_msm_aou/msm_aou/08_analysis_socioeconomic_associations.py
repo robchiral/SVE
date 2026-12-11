@@ -1,9 +1,6 @@
 import sys
 from pathlib import Path
 
-import matplotlib as mpl
-mpl.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
@@ -13,15 +10,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if (_REPO_ROOT / "config.py").is_file() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from config import parse_dataset_arg
+from config import DISEASE_ONSET_GROUP, parse_dataset_arg
 from utils import (
     add_fdr_columns,
     apply_display_names,
-    apply_publication_style,
-    compact_legend_kwargs,
     condition_sort_key,
-    display_condition_name,
-    forest_disease_order,
     format_count_column,
     format_count_column_masked,
     format_estimate_ci_column,
@@ -29,15 +22,10 @@ from utils import (
     format_p_column,
     fill_missing_cci,
     random_effects_meta_analysis,
-    save_figure,
     zscore_series,
 )
 
 OUTCOMES = ["prediction", "overall_pct"]
-OUTCOME_LABELS = {
-    "prediction": "Predicted expressivity",
-    "overall_pct": "Composite burden",
-}
 
 _RACE_NORMALIZE = {
     "white": "White",
@@ -61,16 +49,6 @@ TERM_DISPLAY = {
     "sex": "Female sex",
     "years_followed_z": "Years followed (per SD)",
 }
-TERM_COLORS = {
-    "Black": "#E15759",
-    "Hispanic": "#F28E2B",
-    "Asian": "#76B7B2",
-    "Native American": "#B07AA1",
-    "age_z": "#4E79A7",
-    "sex": "#59A14F",
-    "years_followed_z": "#EDC948",
-}
-
 MIN_N = 30
 MIN_RACE_N = 10
 
@@ -85,9 +63,6 @@ PHENOTYPES = CFG["phenotypes"]
 DEMOG_PATH = CFG["demog"]
 OUTPUT_CSV = CFG["out_08_csv"]
 OUTPUT_KW_CSV = CFG["out_08_kw_csv"]
-OUTPUT_FOREST_PLOT = CFG["out_08_forest_plot"]
-
-apply_publication_style()
 
 
 def _normalize_race(race_series: pd.Series) -> pd.Series:
@@ -200,6 +175,14 @@ def run_regression(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(results)
 
 
+ONSET_META_LABELS = ["ALL", "ONSET_ADULT", "ONSET_EARLY"]
+ONSET_META_DISPLAY = {
+    "ALL": "Meta-analysis (all)",
+    "ONSET_ADULT": "Meta-analysis (adult-progressive)",
+    "ONSET_EARLY": "Meta-analysis (early / congenital)",
+}
+
+
 def run_pooled_regression(per_disease_df: pd.DataFrame) -> pd.DataFrame:
     if per_disease_df.empty:
         return pd.DataFrame()
@@ -214,6 +197,18 @@ def run_pooled_regression(per_disease_df: pd.DataFrame) -> pd.DataFrame:
             result = random_effects_meta_analysis(subset, condition_label="ALL", term=term, outcome=outcome)
             if not result.empty:
                 pooled.append(result)
+            if term == "age_z":
+                for onset_label, meta_key in [
+                    ("Adult-progressive onset", "ONSET_ADULT"),
+                    ("Early / congenital onset", "ONSET_EARLY"),
+                ]:
+                    onset_sub = subset[subset["Condition"].map(DISEASE_ONSET_GROUP) == onset_label]
+                    if len(onset_sub) >= 3:
+                        res_onset = random_effects_meta_analysis(
+                            onset_sub, condition_label=meta_key, term=term, outcome=outcome
+                        )
+                        if not res_onset.empty:
+                            pooled.append(res_onset)
     return pd.concat(pooled, ignore_index=True) if pooled else pd.DataFrame()
 
 
@@ -240,97 +235,8 @@ def compute_kw_tests(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(results)
 
 
-def plot_regression_forest(results_df: pd.DataFrame, output_path: Path) -> None:
-    if results_df.empty:
-        return
-
-    terms_present = [t for t in TERM_ORDER if t in results_df["term"].values]
-    if not terms_present:
-        return
-
-    order = forest_disease_order(results_df["Condition"].unique())
-    y_pos = {cond: i for i, cond in enumerate(order)}
-
-    n_cols = len(OUTCOMES)
-    fig, axes = plt.subplots(
-        1, n_cols,
-        figsize=(7 * n_cols, max(4, 0.45 * len(order) + 2)),
-        sharey=True,
-    )
-    if n_cols == 1:
-        axes = [axes]
-
-    # Descending so first term (age_z) gets +0.25 → top; matches legend order
-    offsets = np.linspace(0.25, -0.25, len(terms_present))
-    term_offsets = dict(zip(terms_present, offsets))
-
-    for col_idx, outcome in enumerate(OUTCOMES):
-        ax = axes[col_idx]
-        outcome_df = results_df[results_df["outcome"] == outcome]
-        if outcome_df.empty:
-            ax.axis("off")
-            continue
-
-        for term in terms_present:
-            term_df = outcome_df[outcome_df["term"] == term].set_index("Condition")
-            coefs, lowers, uppers, ys = [], [], [], []
-            for cond in order:
-                if cond in term_df.index:
-                    row = term_df.loc[cond]
-                    coefs.append(row["coef"])
-                    lowers.append(row["ci_lower"])
-                    uppers.append(row["ci_upper"])
-                    ys.append(y_pos[cond] + term_offsets[term])
-            if not coefs:
-                continue
-            coef_arr = np.array(coefs, dtype=float)
-            xerr = np.vstack([coef_arr - np.array(lowers), np.array(uppers) - coef_arr])
-            ax.errorbar(
-                coef_arr, ys,
-                xerr=xerr, fmt="o",
-                color=TERM_COLORS[term], ecolor=TERM_COLORS[term],
-                elinewidth=1.3, capsize=0,
-                label=TERM_DISPLAY[term], markersize=5,
-            )
-
-            if "q_value" in term_df.columns:
-                for cond in order:
-                    if cond in term_df.index:
-                        row = term_df.loc[cond]
-                        qval = row["q_value"] if "q_value" in row.index else np.nan
-                        if pd.notna(qval) and qval < 0.05 and pd.notna(row["ci_upper"]):
-                            ax.annotate(
-                                '*',
-                                xy=(row["ci_upper"], y_pos[cond] + term_offsets[term]),
-                                xytext=(2, 0),
-                                textcoords='offset points',
-                                color=TERM_COLORS[term],
-                                va='center',
-                                ha='left',
-                            )
-
-        ax.axvline(0, color="black", linestyle="--", linewidth=1)
-        ax.set_yticks(list(range(len(order))))
-        if col_idx == 0:
-            ax.set_yticklabels(
-                ["Meta-analysis" if c == "ALL" else display_condition_name(c) for c in order],
-            )
-        else:
-            ax.tick_params(labelleft=False)
-        ax.set_xlabel("Standardized β (95% CI)")
-        ax.set_title(OUTCOME_LABELS.get(outcome, outcome))
-        ax.grid(axis="x", linestyle="--", alpha=0.3)
-        ax.legend(
-            **compact_legend_kwargs(loc="best"),
-        )
-
-    fig.tight_layout()
-    save_figure(fig, output_path)
-    plt.close(fig)
-
-
 def main() -> None:
-    for path in [OUTPUT_CSV, OUTPUT_KW_CSV, OUTPUT_FOREST_PLOT]:
+    for path in [OUTPUT_CSV, OUTPUT_KW_CSV]:
         path.parent.mkdir(parents=True, exist_ok=True)
 
     print("Loading data...")
@@ -356,16 +262,19 @@ def main() -> None:
         [r for r in [per_disease_df, pooled_df] if not r.empty],
         ignore_index=True,
     )
-    results_df["_scope"] = np.where(results_df["Condition"] == "ALL", "pooled", "disease_specific")
+    results_df["_scope"] = np.where(results_df["Condition"].isin(ONSET_META_LABELS), "pooled", "disease_specific")
     results_df = add_fdr_columns(
         results_df,
         p_col="p_value",
         group_cols=["term", "_scope"],
         q_col="q_value",
     )
-    results_df.loc[results_df["Condition"] == "ALL", "q_value"] = np.nan
+    results_df.loc[results_df["Condition"].isin(ONSET_META_LABELS), "q_value"] = np.nan
 
     export_df = apply_display_names(results_df, {"Condition": "condition", "outcome": "metric"})
+    for meta_key, meta_disp in ONSET_META_DISPLAY.items():
+        raw_mask = results_df["Condition"] == meta_key
+        export_df.loc[raw_mask, "Condition"] = meta_disp
     export_df["term"] = export_df["term"].map(TERM_DISPLAY).fillna(export_df["term"])
     export_df["Standardized β (95% CI)"] = format_estimate_ci_column(
         export_df, "coef", "ci_lower", "ci_upper", decimals=3,
@@ -374,9 +283,9 @@ def main() -> None:
     export_df["q_value"] = format_p_column(export_df["q_value"])
     export_df["n"] = _fmt_count(export_df["n"])
     if "n_studies" in export_df.columns:
-        _meta = export_df["Condition"] == "Meta-analysis"
+        _meta = results_df["Condition"].isin(ONSET_META_LABELS)
         export_df.loc[_meta, "Condition"] = (
-            "Meta-analysis (n=" + export_df.loc[_meta, "n_studies"].astype(int).astype(str) + ")"
+            export_df.loc[_meta, "Condition"] + " (n=" + export_df.loc[_meta, "n_studies"].astype(int).astype(str) + ")"
         )
         export_df = export_df.drop(columns=["n_studies"])
     export_df = export_df.rename(columns={
@@ -405,10 +314,6 @@ def main() -> None:
         })
         export_kw.to_csv(OUTPUT_KW_CSV, index=False)
         print(f"Wrote Kruskal-Wallis results to {OUTPUT_KW_CSV}")
-
-    print("Plotting forest plot...")
-    plot_regression_forest(results_df, OUTPUT_FOREST_PLOT)
-    print(f"Wrote forest plot to {OUTPUT_FOREST_PLOT}")
 
 
 if __name__ == "__main__":

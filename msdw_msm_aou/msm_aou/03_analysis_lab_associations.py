@@ -1,8 +1,6 @@
 import sys
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
 import pandas as pd
 import statsmodels.api as sm
 
@@ -14,16 +12,13 @@ from config import parse_dataset_arg
 from utils import (
     add_fdr_columns,
     apply_display_names,
-    apply_publication_style,
     condition_sort_key,
-    display_lab_name,
     format_count_column,
     format_count_column_masked,
     format_estimate_ci_column,
     format_p_column,
     format_percent_column,
     fill_missing_cci,
-    plot_regression_associations,
     zscore_series,
 )
 
@@ -42,18 +37,9 @@ CARRIER_STATUS_PATH = CFG["carrier_status"]
 DEMOG_PATH = CFG["demog"]
 
 OUTPUT_CSV = CFG["out_03_csv"]
-OUTPUT_PLOT = CFG["out_03_plot"]
 
 MIN_N = 30
 COVARIATES = ["age", "gender", "cci_comorbidity_only", "years_followed"]
-apply_publication_style()
-
-
-def format_lab_label(value: str) -> str:
-    if " (" in value and value.endswith(")"):
-        lab, suffix = value.rsplit(" (", 1)
-        return f"{display_lab_name(lab)} ({suffix}"
-    return display_lab_name(value)
 
 
 def load_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -131,7 +117,6 @@ def run_regression(df: pd.DataFrame, target_col: str, predictor_col: str) -> dic
 
 def main() -> None:
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PLOT.parent.mkdir(parents=True, exist_ok=True)
 
     base, labs, disease_lab, plp = load_inputs()
 
@@ -264,11 +249,7 @@ def main() -> None:
     other_cols = [c for c in export_df.columns if c not in ordered_cols]
     export_df = export_df[ordered_cols + other_cols]
     export_df.to_csv(OUTPUT_CSV, index=False)
-    results_for_plot = results_df.copy()
-    results_for_plot["Lab_Label"] = results_for_plot["Lab_Label"].apply(format_lab_label)
-    plot_regression_associations(results_for_plot, OUTPUT_PLOT)
     print(f"Wrote results to {OUTPUT_CSV}")
-    print(f"Wrote plot to {OUTPUT_PLOT}")
 
     if avail_records:
         avail_path = OUTPUT_CSV.with_name("03_lab_availability.csv")

@@ -5,11 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
-import matplotlib as mpl
-import matplotlib.font_manager as fm
 import numpy as np
 import pandas as pd
-import seaborn as sns
 from scipy.optimize import minimize_scalar
 from scipy.stats import norm, spearmanr, t
 from sklearn.metrics import roc_auc_score
@@ -26,57 +23,10 @@ from config import (
     MSDW_DISEASE_LAB_PATH,
     MSDW_ESSENTIAL_COHORT_PATH,
     MSDW_NON_ML_LABS_PATH,
-    MSDW_RESULTS_PLOTS_DIR,
     MSDW_RESULTS_TABLES_DIR,
     MSDW_STATUS_PATH,
     TARGET_DISEASES,
 )
-
-_font_path = "arial.ttf"
-if os.path.exists(_font_path):
-    fm.fontManager.addfont(_font_path)
-    _font_name = fm.FontProperties(fname=_font_path).get_name()
-    mpl.rcParams["font.family"] = _font_name
-    mpl.rcParams["font.sans-serif"] = [_font_name]
-
-import matplotlib.pyplot as plt
-
-
-PUBLICATION_COLORS = {
-    "case": "#4c72b0",
-    "control": "#c44e52",
-    "reference": "#55a868",
-    "ml_prediction": "#4c72b0",
-    "overall_pct": "#dd8452",
-    "ml_prediction_all": "#55a868",
-    "ml_prediction_cases": "#4c72b0",
-    "ml_prediction_controls": "#c44e52",
-    "total_hpo_pct": "#937860",
-    "total_util_pct": "#da8bc3",
-}
-
-PLOT_TITLE_SIZE = 12
-PLOT_LABEL_SIZE = 12
-PLOT_TICK_SIZE = 12
-PLOT_LEGEND_SIZE = 10
-
-
-def compact_legend_kwargs(**overrides):
-    kwargs = {
-        "fontsize": PLOT_LEGEND_SIZE,
-        "title_fontsize": PLOT_LEGEND_SIZE,
-        "frameon": True,
-        "facecolor": "white",
-        "framealpha": 0.80,
-        "edgecolor": "#dddddd",
-        "handletextpad": 0.35,
-        "handlelength": 1.1,
-        "borderpad": 0.25,
-        "labelspacing": 0.25,
-        "borderaxespad": 0.3,
-    }
-    kwargs.update(overrides)
-    return kwargs
 
 _CONDITION_ORDER = {
     re.sub(r"\s+", " ", disease.strip().lower()): index
@@ -508,56 +458,6 @@ def condition_sort_key(value):
     )
 
 
-def forest_disease_order(conditions, meta_label: str = "ALL") -> list:
-    """Return conditions ordered for forest plots: A→Z displayed top-to-bottom, meta-analysis at top.
-
-    Works with a non-inverted y-axis: the returned list's last element gets the highest
-    y-index and therefore appears at the top. Do NOT call invert_yaxis() with this helper.
-    """
-    conds = list(conditions)
-    has_meta = meta_label in conds
-    non_meta = [c for c in conds if c != meta_label]
-    return sorted(non_meta, key=condition_sort_key, reverse=True) + (
-        [meta_label] if has_meta else []
-    )
-
-
-def apply_publication_style():
-    mpl.rcdefaults()
-    sns.set_theme(
-        context="paper",
-        style="whitegrid",
-        palette="colorblind",
-        rc={
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "axes.edgecolor": "#444444",
-            "axes.linewidth": 0.8,
-            "axes.titlesize": PLOT_TITLE_SIZE,
-            "axes.labelsize": PLOT_LABEL_SIZE,
-            "figure.facecolor": "white",
-            "savefig.facecolor": "white",
-            "savefig.dpi": 300,
-            "grid.alpha": 0.25,
-            "grid.linestyle": "--",
-            "legend.frameon": True,
-            "legend.facecolor": "white",
-            "legend.framealpha": 0.80,
-            "legend.edgecolor": "#dddddd",
-            "legend.fontsize": PLOT_LEGEND_SIZE,
-            "legend.title_fontsize": PLOT_LEGEND_SIZE,
-            "xtick.labelsize": PLOT_TICK_SIZE,
-            "ytick.labelsize": PLOT_TICK_SIZE,
-        },
-    )
-
-
-def save_figure(fig, output_path, dpi=300):
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=dpi, bbox_inches="tight", facecolor="white")
-
-
 def add_fdr_columns(
     df,
     p_col,
@@ -589,153 +489,6 @@ def add_fdr_columns(
         result.loc[valid_indices, q_col] = qvals
 
     return result
-
-def plot_regression_associations(results_df, output_path):
-    if results_df.empty:
-        return
-
-    diseases = sorted(results_df["Disease"].unique(), key=condition_sort_key)
-    n_diseases = len(diseases)
-    cols = 3
-    rows = (n_diseases + cols - 1) // cols
-
-    row_heights = []
-    for r in range(rows):
-        d_idxs = [r * cols + c for c in range(cols)]
-        row_max_labs = 0
-        for idx in d_idxs:
-            if idx < n_diseases:
-                disease = diseases[idx]
-                n_labs = len(results_df[results_df["Disease"] == disease]["Lab_Label"].unique())
-                row_max_labs = max(row_max_labs, n_labs)
-        row_heights.append(max(row_max_labs, 2))
-
-    total_height = sum([1.5 + (height * 0.5) for height in row_heights])
-
-    fig, axes = plt.subplots(
-        rows,
-        cols,
-        figsize=(15, total_height),
-        sharex=False,
-        gridspec_kw={"height_ratios": row_heights},
-    )
-    if n_diseases == 1:
-        axes = [axes]
-    else:
-        axes = axes.flatten()
-
-    predictor_priority = [
-        "ML_Prediction",
-        "overall_pct",
-        "total_hpo_pct",
-        "total_util_pct",
-        "ML_Prediction_All",
-        "ML_Prediction_Cases",
-        "ML_Prediction_Controls",
-    ]
-    unique_predictors = [
-        predictor for predictor in predictor_priority if predictor in results_df["Predictor"].unique()
-    ]
-    default_colors = {
-        "ML_Prediction": PUBLICATION_COLORS["ml_prediction"],
-        "overall_pct": PUBLICATION_COLORS["overall_pct"],
-        "total_hpo_pct": PUBLICATION_COLORS["total_hpo_pct"],
-        "total_util_pct": PUBLICATION_COLORS["total_util_pct"],
-        "ML_Prediction_All": PUBLICATION_COLORS["ml_prediction_all"],
-        "ML_Prediction_Cases": PUBLICATION_COLORS["ml_prediction_cases"],
-        "ML_Prediction_Controls": PUBLICATION_COLORS["ml_prediction_controls"],
-    }
-
-    n_preds = len(unique_predictors)
-    if n_preds == 1:
-        offsets = {predictor: 0 for predictor in unique_predictors}
-    else:
-        spread = 0.3 if n_preds == 2 else 0.4
-        offsets = {
-            predictor: (-spread / 2) + (spread * idx / (n_preds - 1))
-            for idx, predictor in enumerate(unique_predictors)
-        }
-
-    for i, disease in enumerate(diseases):
-        ax = axes[i]
-        df_d = results_df[results_df["Disease"] == disease].copy()
-
-        labs = list(dict.fromkeys(df_d["Lab_Label"]))
-        y_pos = np.arange(len(labs))
-
-        row_idx = i // cols
-        row_d_idxs = [row_idx * cols + c for c in range(cols)]
-        row_max_labs = 0
-        for idx in row_d_idxs:
-            if idx < n_diseases:
-                disease_row = diseases[idx]
-                n_labs = len(results_df[results_df["Disease"] == disease_row]["Lab_Label"].unique())
-                row_max_labs = max(row_max_labs, n_labs)
-        row_max_labs = max(row_max_labs, 2)
-
-        ax.set_ylim(row_max_labs - 0.5, -0.5)
-        centering_offset = (row_max_labs - len(labs)) / 2.0
-
-        for j, lab in enumerate(labs):
-            lab_data = df_d[df_d["Lab_Label"] == lab]
-            for _, row in lab_data.iterrows():
-                predictor = row["Predictor"]
-                coef = row["Coef"]
-                low = row["CI_Lower"]
-                high = row["CI_Upper"]
-                y = j + centering_offset + offsets[predictor]
-                color = default_colors.get(predictor, "#333333")
-                ax.errorbar(
-                    coef,
-                    y,
-                    xerr=[[coef - low], [high - coef]],
-                    fmt="o",
-                    color=color,
-                    ecolor=color,
-                    elinewidth=1.3,
-                    capsize=0,
-                    label=predictor if j == 0 else "",
-                )
-                if "q_value" in row.index and pd.notna(row["q_value"]) and row["q_value"] < 0.05 and pd.notna(high):
-                    ax.annotate(
-                        '*',
-                        xy=(high, y),
-                        xytext=(2, 0),
-                        textcoords='offset points',
-                        color=color,
-                        va='center',
-                        ha='left',
-                        fontsize=PLOT_TICK_SIZE,
-                    )
-
-        ax.set_yticks(y_pos + centering_offset)
-        ax.set_yticklabels(labs)
-        ax.axvline(0, color="black", linestyle="--", linewidth=0.8)
-        ax.set_title(display_condition_name(disease))
-        ax.set_xlabel("Standardized β (95% CI)")
-        ax.grid(axis="x", linestyle="--", alpha=0.3)
-
-        if i == 0:
-            from matplotlib.lines import Line2D
-
-            custom_lines = []
-            labels_legend = []
-            for predictor in unique_predictors:
-                color = default_colors.get(predictor, "#333333")
-                custom_lines.append(Line2D([0], [0], color=color, marker="o", linestyle=""))
-                labels_legend.append(display_predictor_name(predictor))
-            ax.legend(
-                custom_lines,
-                labels_legend,
-                **compact_legend_kwargs(title=None, loc="best"),
-            )
-
-    for j in range(i + 1, len(axes)):
-        axes[j].axis("off")
-
-    fig.tight_layout()
-    save_figure(fig, output_path)
-    plt.close(fig)
 
 def condition_to_slug(condition):
     return str(condition).strip().lower().replace("-", "_").replace(" ", "_")
@@ -1404,20 +1157,13 @@ def random_effects_meta_analysis(
 
 def ensure_report_dirs():
     tables_dir = Path(MSDW_RESULTS_TABLES_DIR)
-    plots_dir = Path(MSDW_RESULTS_PLOTS_DIR)
     tables_dir.mkdir(parents=True, exist_ok=True)
-    plots_dir.mkdir(parents=True, exist_ok=True)
-    return tables_dir, plots_dir
+    return tables_dir
 
 
 def report_table_path(filename):
-    tables_dir, _ = ensure_report_dirs()
+    tables_dir = ensure_report_dirs()
     return tables_dir / filename
-
-
-def report_plot_path(filename):
-    _, plots_dir = ensure_report_dirs()
-    return plots_dir / filename
 
 
 def prediction_filename(disease_name, objective="reg_logistic", weighted=True):
@@ -1446,8 +1192,8 @@ def find_prediction_file(disease_name, results_dir=ML_RESULTS_DIR, objective="re
     return filepath
 
 
-def iter_prediction_files(results_dir=ML_RESULTS_DIR, weighted=True):
-    suffix = "*_weighted_predictions.csv" if weighted else "*_predictions.csv"
+def iter_prediction_files(results_dir=ML_RESULTS_DIR, weighted=True, objective="reg_logistic"):
+    suffix = f"*_{objective}_weighted_predictions.csv" if weighted else f"*_{objective}_predictions.csv"
     return sorted(Path(results_dir).glob(suffix))
 
 

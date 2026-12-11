@@ -1,51 +1,56 @@
+"""Replacement Figure 6 analyses:
+  Part A (06_expressivity_distribution): Non-circular all-carrier expressivity distributions
+    ordered by literature-established clinical penetrance tier (High / Moderate / Low),
+    comparing P/LP/pLOF, VUS, B/LB, and noncarriers without HPO-based filtering.
+  Part B (06b_gene_consequence_expressivity): PTV (LOF) vs missense comparisons among
+    P/LP/pLOF carriers and gene-level expressivity gradients across multi-gene diseases.
+"""
+
+from __future__ import annotations
+
 import sys
 from pathlib import Path
 
-import matplotlib as mpl
-mpl.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
+import statsmodels.api as sm
 from scipy.stats import mannwhitneyu
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if (_REPO_ROOT / "config.py").is_file() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from config import parse_dataset_arg
+from config import (
+    DISEASE_PENETRANCE_ORDER,
+    DISEASE_PENETRANCE_TIER,
+    parse_dataset_arg,
+)
 from utils import (
+    add_fdr_columns,
     apply_display_names,
-    apply_publication_style,
     classify_variant,
-    compact_legend_kwargs,
-    compute_lab_expressing,
     condition_sort_key,
-    display_condition_name,
+    fill_missing_cci,
     format_count_column,
     format_count_column_masked,
+    format_estimate_ci_column,
     format_median_iqr,
     format_number_column,
     format_p_column,
-    save_figure,
+    random_effects_meta_analysis,
+    zscore_series,
 )
 
 OUTCOMES = ["prediction_pct", "overall_pct"]
-OUTCOME_LABELS = {
-    "prediction_pct": "Predicted expressivity percentile",
-    "overall_pct": "Composite burden",
-}
 GROUP_ORDER = [
-    "Penetrant P/LP/pLOF",
-    "Non-penetrant P/LP/pLOF",
+    "P/LP/pLOF",
     "VUS",
     "B/LB",
     "Noncarriers",
 ]
-EXCLUDED_POSSIBLE_GROUP = "Possible penetrant P/LP/pLOF (excluded)"
-_STANDARD_COLORS = mpl.rcParamsDefault["axes.prop_cycle"].by_key()["color"]
-GROUP_COLORS = dict(zip(GROUP_ORDER, _STANDARD_COLORS))
 MIN_GROUP = 10
+MIN_CONSEQUENCE_N = 5
+MIN_GENE_N = 5
 
 CFG = parse_dataset_arg(sys.argv)
 IS_AOU = CFG["name"] == "aou"
@@ -54,22 +59,18 @@ ID = CFG["id_col"]
 
 PARTICIPANT_CLASSIFICATION = CFG["carrier_status"]
 PREDICTIONS_PATH = CFG["predictions"]
-STATUS_PATH = CFG["status"]
 PHENOTYPES = CFG["phenotypes"]
-LABS_PATH = CFG["labs"]
-DISEASE_LAB_MAP = CFG["disease_lab_map"]
+INPUT_PATH = CFG["ml_input"]
 DEMOG_PATH = CFG["demog"]
 OUTPUT_CSV = CFG["out_06_csv"]
-OUTPUT_PLOT = CFG["out_06_plot"]
-
-apply_publication_style()
+OUTPUT_STRATA_CSV = CFG["out_06b_strata_csv"]
 
 
 def load_inputs() -> pd.DataFrame:
     carriers = pd.read_csv(
         PARTICIPANT_CLASSIFICATION,
         sep="\t",
-        usecols=[ID, "DISEASE", "GENETIC_STATUS", "PATHOGENICITY_CLASS"],
+        usecols=[ID, "DISEASE", "GENETIC_STATUS", "PATHOGENICITY_CLASS", "PLP_CONSEQUENCES", "PLP_GENES"],
     ).rename(
         columns={
             "DISEASE": "Condition",
@@ -81,356 +82,316 @@ def load_inputs() -> pd.DataFrame:
         carriers["path_class"],
         carriers["genetic_status"],
     )
+    carriers["group"] = carriers["variant_category"].map({
+        "P/LP": "P/LP/pLOF",
+        "VUS": "VUS",
+        "B/LB": "B/LB",
+        "noncarrier": "Noncarriers",
+    })
 
     predictions = pd.read_parquet(
         PREDICTIONS_PATH,
-        columns=[ID, "Condition", "prediction_pct"],
+        columns=[ID, "Condition", "prediction", "prediction_pct"],
     )
-
-    status = pd.read_parquet(
-        STATUS_PATH,
-        columns=[ID, "Condition", "status"],
-    ).rename(columns={"status": "case_status"})
-    status["case_status"] = pd.to_numeric(status["case_status"], errors="coerce")
-
     phenotypes = pd.read_parquet(
         PHENOTYPES,
-        columns=[ID, "Condition", "hpo_id", "overall_pct"],
+        columns=[ID, "Condition", "overall_pct", "cci_comorbidity_only"],
     )
+    cov = pd.read_parquet(
+        INPUT_PATH,
+        columns=[ID, "Condition", "age", "gender"],
+    )
+    demog = pd.read_parquet(
+        DEMOG_PATH,
+        columns=[ID, "years_followed"],
+    ).drop_duplicates(subset=[ID])
 
     df = carriers.merge(predictions, on=[ID, "Condition"], how="left")
-    df = df.merge(status, on=[ID, "Condition"], how="left")
     df = df.merge(phenotypes, on=[ID, "Condition"], how="left")
+    df = df.merge(cov, on=[ID, "Condition"], how="left")
+    df = df.merge(demog, on=ID, how="left")
+    df = fill_missing_cci(df)
 
-    for col in ["prediction_pct", "overall_pct", "hpo_id", "case_status"]:
+    for col in ["prediction", "prediction_pct", "overall_pct", "age", "gender", "cci_comorbidity_only", "years_followed"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    lab_expr = compute_lab_expressing(ID, DISEASE_LAB_MAP, LABS_PATH, DEMOG_PATH)
-    lab_expr["_meets_lab_criteria"] = True
-    df = df.merge(lab_expr, on=[ID, "Condition"], how="left")
-    df["_meets_lab_criteria"] = df["_meets_lab_criteria"].fillna(False)
-
-    plp_mask = df["variant_category"] == "P/LP"
-    penetrant = plp_mask & ((df["case_status"] == 1) | df["_meets_lab_criteria"])
-    possible_penetrant = plp_mask & ~penetrant & (df["hpo_id"].fillna(0) > 0)
-    non_penetrant = plp_mask & ~penetrant & ~possible_penetrant
-    df["group"] = np.select(
-        [
-            penetrant,
-            possible_penetrant,
-            non_penetrant,
-            df["variant_category"] == "VUS",
-            df["variant_category"] == "B/LB",
-            df["variant_category"] == "noncarrier",
-        ],
-        [
-            "Penetrant P/LP/pLOF",
-            EXCLUDED_POSSIBLE_GROUP,
-            "Non-penetrant P/LP/pLOF",
-            "VUS",
-            "B/LB",
-            "Noncarriers",
-        ],
-        default="Unknown",
-    )
 
     return df
 
 
+def _penetrance_sort_key(condition: str) -> tuple[int, str]:
+    try:
+        idx = DISEASE_PENETRANCE_ORDER.index(condition)
+    except ValueError:
+        idx = len(DISEASE_PENETRANCE_ORDER)
+    return idx, condition
+
+
+# ---------- Part A: All-carrier distributions ordered by penetrance tier ----------
+
 def compute_distribution_stats(df: pd.DataFrame) -> pd.DataFrame:
     results = []
-    for condition in sorted(df["Condition"].unique(), key=condition_sort_key):
+    for condition in sorted(df["Condition"].unique(), key=_penetrance_sort_key):
         cond_df = df[df["Condition"] == condition]
+        tier = DISEASE_PENETRANCE_TIER.get(condition, "Other")
         for outcome in OUTCOMES:
             for group_label in GROUP_ORDER:
                 vals = cond_df.loc[cond_df["group"] == group_label, outcome].dropna().values.astype(float)
                 if len(vals) == 0:
                     continue
-                mean_val = float(np.mean(vals))
                 results.append({
                     "Condition": condition,
+                    "penetrance_tier": tier,
                     "outcome": outcome,
                     "group": group_label,
                     "n": len(vals),
                     "median": float(np.median(vals)),
                     "iqr_lower": float(np.percentile(vals, 25)),
                     "iqr_upper": float(np.percentile(vals, 75)),
-                    "sd": float(np.std(vals, ddof=1)) if len(vals) > 1 else np.nan,
-                    "cv": float(np.std(vals, ddof=1) / mean_val) if len(vals) > 1 and mean_val > 0 else np.nan,
                     "pct_10": float(np.percentile(vals, 10)),
                     "pct_90": float(np.percentile(vals, 90)),
+                    "span_p10_p90": float(np.percentile(vals, 90) - np.percentile(vals, 10)),
                 })
     return pd.DataFrame(results)
 
 
-def compute_mwu_tests(df: pd.DataFrame) -> pd.DataFrame:
-    """One-sided MWU: penetrant P/LP/pLOF > non-penetrant P/LP/pLOF."""
+def compute_carrier_vs_noncarrier_mwu(df: pd.DataFrame) -> pd.DataFrame:
+    """One-sided MWU: all P/LP/pLOF carriers > noncarriers (no circular HPO filtering)."""
     results = []
-    for condition in sorted(df["Condition"].unique(), key=condition_sort_key):
+    for condition in sorted(df["Condition"].unique(), key=_penetrance_sort_key):
         cond_df = df[df["Condition"] == condition]
         for outcome in OUTCOMES:
-            pen_vals = cond_df.loc[
-                cond_df["group"] == "Penetrant P/LP/pLOF", outcome
-            ].dropna().values.astype(float)
-            non_vals = cond_df.loc[
-                cond_df["group"] == "Non-penetrant P/LP/pLOF", outcome
-            ].dropna().values.astype(float)
-            if len(pen_vals) >= MIN_GROUP and len(non_vals) >= MIN_GROUP:
-                stat, p = mannwhitneyu(pen_vals, non_vals, alternative="greater")
+            c_vals = cond_df.loc[cond_df["group"] == "P/LP/pLOF", outcome].dropna().values.astype(float)
+            nc_vals = cond_df.loc[cond_df["group"] == "Noncarriers", outcome].dropna().values.astype(float)
+            if len(c_vals) >= MIN_GROUP and len(nc_vals) >= MIN_GROUP:
+                _, p = mannwhitneyu(c_vals, nc_vals, alternative="greater")
                 results.append({
                     "Condition": condition,
                     "outcome": outcome,
                     "mwu_p_value": float(p),
-                    "n_penetrant_mwu": len(pen_vals),
-                    "n_nonpenetrant_mwu": len(non_vals),
                 })
     mwu_df = pd.DataFrame(results)
     if not mwu_df.empty:
-        n_tests = len(mwu_df)
-        mwu_df["mwu_p_adj"] = (mwu_df["mwu_p_value"] * n_tests).clip(upper=1.0)
+        mwu_df = add_fdr_columns(mwu_df, p_col="mwu_p_value", group_cols=["outcome"], q_col="mwu_p_adj")
     return mwu_df
 
 
-def plot_distributions(
-    df: pd.DataFrame,
-    stats_df: pd.DataFrame,
-    mwu_df: pd.DataFrame,
-    output_path: Path,
-) -> None:
-    qualifying = stats_df[stats_df["n"] >= MIN_GROUP]
-    valid_conditions = set(qualifying["Condition"].unique())
+# ---------- Part B: PTV vs missense & Gene-level expressivity ----------
 
-    if not valid_conditions:
-        return
+def compute_consequence_and_gene_strata(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run (1) PTV/LOF vs missense adjusted regressions among P/LP/pLOF carriers and
+    (2) gene-level carrier vs noncarrier regressions & medians for multi-gene diseases."""
+    plp = df[df["group"] == "P/LP/pLOF"].copy()
 
-    # Alphabetical disease order, displayed top-to-bottom on an inverted y-axis.
-    order = sorted(valid_conditions, key=condition_sort_key)
-    n_diseases = len(order)
-    y_spacing = 0.90
-    y_pos = {cond: i * y_spacing for i, cond in enumerate(order)}
-
-    n_groups = len(GROUP_ORDER)
-    # Negative offset appears higher on the inverted y-axis; penetrant P/LP/pLOF is first.
-    offsets = np.linspace(-0.28, 0.28, n_groups)
-    group_offsets = dict(zip(GROUP_ORDER, offsets))
-    violin_width = 0.10
-    y_pad = max(abs(offsets)) + violin_width / 2 + 0.08
-
-    # Pre-index significant results for quick lookup: (Condition, outcome) → True
-    sig_set = set()
-    if not mwu_df.empty and "mwu_p_adj" in mwu_df.columns:
-        sig_set = set(
-            mwu_df.loc[mwu_df["mwu_p_adj"] < 0.05, ["Condition", "outcome"]]
-            .itertuples(index=False, name=None)
-        )
-
-    n_cols = len(OUTCOMES)
-    fig, axes = plt.subplots(
-        1, n_cols,
-        figsize=(7 * n_cols, max(4, 0.44 * n_diseases + 1.6)),
-        sharey=True,
-    )
-    if n_cols == 1:
-        axes = [axes]
-
-    def _violin_sample(values, condition, group, outcome, max_points=4000):
-        values = np.asarray(values, dtype=float)
-        values = values[np.isfinite(values)]
-        if len(values) <= max_points:
-            return values
-        seed_text = f"{condition}:{group}:{outcome}"
-        seed = sum((i + 1) * ord(char) for i, char in enumerate(seed_text))
-        rng = np.random.default_rng(seed)
-        return rng.choice(values, size=max_points, replace=False)
-
-    for col_idx, outcome in enumerate(OUTCOMES):
-        ax = axes[col_idx]
-
-        # Track penetrant P/LP/pLOF IQR upper per condition for asterisk placement
-        pen_iqr_upper: dict[str, float] = {}
-
-        for group in GROUP_ORDER:
-            grp_stats = stats_df[
-                (stats_df["outcome"] == outcome) & (stats_df["group"] == group)
-            ].set_index("Condition")
-
-            medians, lowers, uppers, ys = [], [], [], []
-            for cond in order:
-                if cond not in grp_stats.index:
-                    continue
-                row = grp_stats.loc[cond]
-                if row["n"] < MIN_GROUP:
-                    continue
-                raw_vals = df.loc[
-                    (df["Condition"] == cond) & (df["group"] == group),
-                    outcome,
-                ].dropna().values.astype(float)
-                violin_vals = _violin_sample(raw_vals, cond, group, outcome)
-                y = y_pos[cond] + group_offsets[group]
-                if len(violin_vals) >= 2 and np.nanmax(violin_vals) > np.nanmin(violin_vals):
-                    violin = ax.violinplot(
-                        [violin_vals],
-                        positions=[y],
-                        vert=False,
-                        widths=violin_width,
-                        showmeans=False,
-                        showmedians=False,
-                        showextrema=False,
-                    )
-                    for body in violin["bodies"]:
-                        body.set_facecolor(GROUP_COLORS[group])
-                        body.set_edgecolor(GROUP_COLORS[group])
-                        body.set_alpha(0.20)
-                        body.set_linewidth(0.6)
-                        body.set_zorder(2)
-                medians.append(row["median"])
-                lowers.append(row["iqr_lower"])
-                uppers.append(row["iqr_upper"])
-                ys.append(y)
-                if group == "Penetrant P/LP/pLOF":
-                    pen_iqr_upper[cond] = float(row["iqr_upper"])
-
-            if not medians:
+    # 1. PTV (lof) vs missense within P/LP/pLOF carriers
+    cons_rows = []
+    for cond in sorted(plp["Condition"].unique(), key=condition_sort_key):
+        sub = plp[
+            (plp["Condition"] == cond)
+            & (plp["PLP_CONSEQUENCES"].isin(["lof", "missense"]))
+        ].copy()
+        for outcome in ["prediction", "overall_pct"]:
+            d = sub.dropna(subset=[outcome, "age", "gender", "cci_comorbidity_only", "years_followed"]).copy()
+            n_lof = int((d["PLP_CONSEQUENCES"] == "lof").sum())
+            n_mis = int((d["PLP_CONSEQUENCES"] == "missense").sum())
+            if n_lof < MIN_CONSEQUENCE_N or n_mis < MIN_CONSEQUENCE_N:
                 continue
+            y = zscore_series(d[outcome], ddof=0)
+            X = pd.concat([
+                (d["PLP_CONSEQUENCES"] == "lof").astype(float).rename("is_lof"),
+                zscore_series(d["age"], ddof=0).rename("age_z"),
+                d[["gender"]],
+                zscore_series(d["cci_comorbidity_only"], ddof=0).rename("cci_z"),
+                zscore_series(d["years_followed"], ddof=0).rename("yrs_z"),
+            ], axis=1).apply(pd.to_numeric, errors="coerce")
+            valid = X.notna().all(axis=1) & y.notna()
+            X, y = X.loc[valid], y.loc[valid]
+            X = X.loc[:, X.nunique(dropna=False) > 1]
+            if "is_lof" not in X.columns or len(y) < 10:
+                continue
+            model = sm.OLS(y, sm.add_constant(X, has_constant="add").astype(float)).fit()
+            conf = model.conf_int().loc["is_lof"]
+            cons_rows.append({
+                "Analysis": "PTV vs missense",
+                "Condition": cond,
+                "Stratum": "PTV (LOF) vs missense",
+                "outcome": outcome,
+                "n": len(y),
+                "n_group1": n_lof,
+                "n_group2": n_mis,
+                "coef": float(model.params["is_lof"]),
+                "std_error": float(model.bse["is_lof"]),
+                "ci_lower": float(conf[0]),
+                "ci_upper": float(conf[1]),
+                "p_value": float(model.pvalues["is_lof"]),
+                "median_pct": np.nan,
+                "iqr_lower": np.nan,
+                "iqr_upper": np.nan,
+            })
 
-            med_arr = np.array(medians, dtype=float)
-            xerr = np.vstack([
-                med_arr - np.array(lowers, dtype=float),
-                np.array(uppers, dtype=float) - med_arr,
-            ])
-            ax.errorbar(
-                med_arr, ys,
-                xerr=xerr, fmt="x",
-                color=GROUP_COLORS[group], ecolor=GROUP_COLORS[group],
-                capsize=0, markersize=4, elinewidth=0.9,
-                label=group, zorder=3,
-            )
-
-        # Asterisks for Bonferroni-significant penetrant > non-penetrant P/LP/pLOF
-        for cond in order:
-            if (cond, outcome) in sig_set and cond in pen_iqr_upper:
-                x_ast = pen_iqr_upper[cond] + 0.02
-                y_ast = y_pos[cond] + group_offsets["Penetrant P/LP/pLOF"]
-                ax.text(
-                    x_ast, y_ast, "*",
-                    color=GROUP_COLORS["Penetrant P/LP/pLOF"],
-                    ha="left", va="center", fontsize=16, fontweight="bold", zorder=4,
+    cons_df = pd.DataFrame(cons_rows)
+    if not cons_df.empty:
+        pooled_list = []
+        for outcome in ["prediction", "overall_pct"]:
+            osub = cons_df[cons_df["outcome"] == outcome]
+            if len(osub) >= 2:
+                p_row = random_effects_meta_analysis(
+                    osub, condition_label="ALL",
+                    Analysis="PTV vs missense",
+                    Stratum="PTV (LOF) vs missense",
+                    outcome=outcome,
                 )
+                if not p_row.empty:
+                    p_row["n_group1"] = int(osub["n_group1"].sum())
+                    p_row["n_group2"] = int(osub["n_group2"].sum())
+                    pooled_list.append(p_row)
+        if pooled_list:
+            cons_df = pd.concat([cons_df, *pooled_list], ignore_index=True)
+        non_all = cons_df["Condition"] != "ALL"
+        fdr = add_fdr_columns(cons_df[non_all], p_col="p_value", group_cols=["outcome"], q_col="q_value")
+        cons_df["q_value"] = np.nan
+        cons_df.loc[non_all, "q_value"] = fdr["q_value"].values
 
-        ax.set_yticks([y_pos[cond] for cond in order])
-        if col_idx == 0:
-            ax.set_yticklabels(
-                [display_condition_name(c) for c in order],
-            )
-        else:
-            ax.tick_params(labelleft=False)
-        ax.set_ylim(y_pos[order[-1]] + y_pad, y_pos[order[0]] - y_pad)
-        ax.grid(axis="x", linestyle="--", alpha=0.3)
-        ax.grid(axis="y", visible=False)
-        ax.set_xlabel("Within-disease percentile")
-        ax.set_title(OUTCOME_LABELS.get(outcome, outcome))
-        ax.set_xlim(-0.02, 1.05)
+    # 2. Gene-level carrier vs noncarrier regressions & percentiles for multi-gene diseases
+    gene_rows = []
+    for cond in sorted(df["Condition"].unique(), key=condition_sort_key):
+        cond_df = df[df["Condition"] == cond].copy()
+        plp_c = cond_df[cond_df["group"] == "P/LP/pLOF"]
+        # Single-gene carriers only for clean gene attribution
+        single_gene = plp_c[plp_c["PLP_GENES"].notna() & ~plp_c["PLP_GENES"].astype(str).str.contains(r"\|", na=False)]
+        gene_counts = single_gene["PLP_GENES"].value_counts()
+        qual_genes = [g for g, cnt in gene_counts.items() if cnt >= MIN_GENE_N]
+        if len(qual_genes) < 2:
+            continue
 
-    handles = [
-        Line2D(
-            [0], [0],
-            marker="s",
-            linestyle="",
-            color=GROUP_COLORS[group],
-            markerfacecolor=GROUP_COLORS[group],
-            markeredgecolor=GROUP_COLORS[group],
-            markersize=5,
-            label=group,
-        )
-        for group in GROUP_ORDER
-    ]
-    labels = GROUP_ORDER
-    axes[0].legend(
-        handles,
-        labels,
-        **compact_legend_kwargs(loc="upper left", ncol=1, handlelength=0.8),
-    )
+        noncarriers = cond_df[cond_df["group"] == "Noncarriers"]
+        for outcome, pct_col in [("prediction", "prediction_pct"), ("overall_pct", "overall_pct")]:
+            for gene in qual_genes:
+                g_sub = single_gene[single_gene["PLP_GENES"] == gene]
+                g_vals = g_sub[pct_col].dropna().to_numpy(dtype=float)
+                if len(g_vals) < MIN_GENE_N:
+                    continue
+                reg_df = pd.concat([
+                    g_sub.assign(_is_gene=1.0),
+                    noncarriers.assign(_is_gene=0.0),
+                ], ignore_index=True)
+                reg_df = reg_df.dropna(subset=[outcome, "age", "gender", "cci_comorbidity_only", "years_followed"])
+                if (reg_df["_is_gene"] == 1.0).sum() < MIN_GENE_N or len(reg_df) < 30:
+                    continue
+                y = zscore_series(reg_df[outcome], ddof=0)
+                X = pd.concat([
+                    reg_df[["_is_gene"]],
+                    zscore_series(reg_df["age"], ddof=0).rename("age_z"),
+                    reg_df[["gender"]],
+                    zscore_series(reg_df["cci_comorbidity_only"], ddof=0).rename("cci_z"),
+                    zscore_series(reg_df["years_followed"], ddof=0).rename("yrs_z"),
+                ], axis=1).apply(pd.to_numeric, errors="coerce")
+                valid = X.notna().all(axis=1) & y.notna()
+                X, y = X.loc[valid], y.loc[valid]
+                X = X.loc[:, X.nunique(dropna=False) > 1]
+                if "_is_gene" not in X.columns:
+                    continue
+                model = sm.OLS(y, sm.add_constant(X, has_constant="add").astype(float)).fit()
+                conf = model.conf_int().loc["_is_gene"]
+                gene_rows.append({
+                    "Analysis": "Gene-level vs noncarrier",
+                    "Condition": cond,
+                    "Stratum": gene,
+                    "outcome": outcome,
+                    "n": len(y),
+                    "n_group1": int((reg_df.loc[valid, "_is_gene"] == 1.0).sum()),
+                    "n_group2": int((reg_df.loc[valid, "_is_gene"] == 0.0).sum()),
+                    "coef": float(model.params["_is_gene"]),
+                    "std_error": float(model.bse["_is_gene"]),
+                    "ci_lower": float(conf[0]),
+                    "ci_upper": float(conf[1]),
+                    "p_value": float(model.pvalues["_is_gene"]),
+                    "median_pct": float(np.median(g_vals)),
+                    "iqr_lower": float(np.percentile(g_vals, 25)),
+                    "iqr_upper": float(np.percentile(g_vals, 75)),
+                })
 
-    fig.tight_layout()
-    save_figure(fig, output_path)
-    plt.close(fig)
+    gene_df = pd.DataFrame(gene_rows)
+    if not gene_df.empty:
+        gene_df = add_fdr_columns(gene_df, p_col="p_value", group_cols=["outcome"], q_col="q_value")
+
+    return cons_df, gene_df
 
 
 def main() -> None:
-    OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PLOT.parent.mkdir(parents=True, exist_ok=True)
+    for p in [OUTPUT_CSV, OUTPUT_STRATA_CSV]:
+        p.parent.mkdir(parents=True, exist_ok=True)
 
     print("Loading data...")
     df = load_inputs()
-    counts = df["group"].value_counts()
-    excluded_possible = int(counts.get(EXCLUDED_POSSIBLE_GROUP, 0))
-    print(
-        f"Loaded {len(df)} participant-condition rows across {df['Condition'].nunique()} diseases: "
-        + ", ".join(f"{counts.get(g, 0)} {g}" for g in GROUP_ORDER)
-        + f", {excluded_possible} possible penetrant P/LP/pLOF excluded"
-    )
+    print(f"Loaded {len(df):,} participant-condition rows across {df['Condition'].nunique()} diseases")
 
-    print("Computing distribution statistics...")
+    # Part A: Penetrance-tier distributions (all P/LP/pLOF vs VUS vs B/LB vs noncarriers)
     stats_df = compute_distribution_stats(df)
-
-    print("Running Penetrant vs Non-penetrant MWU tests...")
-    mwu_df = compute_mwu_tests(df)
-    if not mwu_df.empty:
-        n_tests = len(mwu_df)
-        n_sig = int((mwu_df["mwu_p_adj"] < 0.05).sum())
-        print(f"  {n_sig}/{n_tests} Bonferroni-significant (alpha=0.05/{n_tests}={0.05/n_tests:.4f})")
-
-    if stats_df.empty:
-        print("No results generated.")
-        return
-
-    # Merge MWU results into main stats table
+    mwu_df = compute_carrier_vs_noncarrier_mwu(df)
     if not mwu_df.empty:
         stats_df = stats_df.merge(
-            mwu_df[["Condition", "outcome", "mwu_p_adj"]],
+            mwu_df[["Condition", "outcome", "mwu_p_value", "mwu_p_adj"]],
             on=["Condition", "outcome"],
             how="left",
         )
     else:
+        stats_df["mwu_p_value"] = np.nan
         stats_df["mwu_p_adj"] = np.nan
 
-    export_df = apply_display_names(
-        stats_df,
-        {"Condition": "condition", "outcome": "metric"},
+    export_a = apply_display_names(stats_df, {"Condition": "condition", "outcome": "metric"})
+    export_a["Median (IQR)"] = export_a.apply(
+        lambda r: format_median_iqr(r["median"], r["iqr_lower"], r["iqr_upper"], decimals=3), axis=1
     )
-    export_df["Median (IQR)"] = export_df.apply(
-        lambda row: format_median_iqr(
-            row["median"], row["iqr_lower"], row["iqr_upper"], decimals=3,
-        ),
-        axis=1,
-    )
-    export_df = export_df.drop(columns=["median", "iqr_lower", "iqr_upper", "sd", "cv"])
-    export_df["pct_10"] = format_number_column(export_df["pct_10"], decimals=3)
-    export_df["pct_90"] = format_number_column(export_df["pct_90"], decimals=3)
-    export_df["n"] = _fmt_count(export_df["n"])
-    export_df["mwu_p_adj"] = format_p_column(export_df["mwu_p_adj"])
-    export_df = export_df.rename(columns={
+    export_a["10th percentile"] = format_number_column(export_a["pct_10"], decimals=3)
+    export_a["90th percentile"] = format_number_column(export_a["pct_90"], decimals=3)
+    export_a["10th-90th span"] = format_number_column(export_a["span_p10_p90"], decimals=3)
+    export_a["n"] = _fmt_count(export_a["n"])
+    export_a["P value"] = format_p_column(export_a["mwu_p_value"])
+    export_a["Bonferroni p value"] = format_p_column(export_a["mwu_p_adj"])
+    export_a = export_a.rename(columns={
         "Condition": "Disease",
+        "penetrance_tier": "Penetrance tier",
         "outcome": "Outcome",
         "group": "Group",
-        "n": "n",
-        "pct_10": "10th percentile",
-        "pct_90": "90th percentile",
-        "mwu_p_adj": "Bonferroni-corrected p value (penetrant vs non-penetrant P/LP/pLOF)",
-    })
-    column_order = [
-        "Disease", "Outcome", "Group", "n",
-        "Median (IQR)", "10th percentile", "90th percentile",
-        "Bonferroni-corrected p value (penetrant vs non-penetrant P/LP/pLOF)",
+    })[
+        [
+            "Disease", "Penetrance tier", "Outcome", "Group", "n",
+            "Median (IQR)", "10th percentile", "90th percentile", "10th-90th span",
+            "P value", "Bonferroni p value",
+        ]
     ]
-    ordered_cols = [c for c in column_order if c in export_df.columns]
-    other_cols = [c for c in export_df.columns if c not in ordered_cols]
-    export_df = export_df[ordered_cols + other_cols]
-    export_df.to_csv(OUTPUT_CSV, index=False)
-    print(f"Wrote results to {OUTPUT_CSV}")
+    export_a.to_csv(OUTPUT_CSV, index=False)
+    print(f"Wrote penetrance-tier distribution table to {OUTPUT_CSV}")
 
-    plot_distributions(df, stats_df, mwu_df, OUTPUT_PLOT)
-    print(f"Wrote plot to {OUTPUT_PLOT}")
+    # Part B: PTV vs missense + Gene-level expressivity
+    cons_df, gene_df = compute_consequence_and_gene_strata(df)
+    comb_b = pd.concat([x for x in [cons_df, gene_df] if not x.empty], ignore_index=True)
+    if not comb_b.empty:
+        exp_b = apply_display_names(comb_b, {"Condition": "condition", "outcome": "metric"})
+        exp_b["Standardized β (95% CI)"] = format_estimate_ci_column(
+            exp_b, "coef", "ci_lower", "ci_upper", decimals=2
+        )
+        exp_b["Median percentile (IQR)"] = exp_b.apply(
+            lambda r: format_median_iqr(r["median_pct"], r["iqr_lower"], r["iqr_upper"], decimals=3)
+            if pd.notna(r.get("median_pct")) else "",
+            axis=1,
+        )
+        exp_b["n"] = _fmt_count(exp_b["n"])
+        exp_b["Group 1 n"] = _fmt_count(exp_b["n_group1"])
+        exp_b["Group 2 n"] = _fmt_count(exp_b["n_group2"])
+        exp_b["P value"] = format_p_column(exp_b["p_value"])
+        exp_b["Bonferroni p value"] = format_p_column(exp_b["q_value"])
+        exp_b = exp_b.rename(columns={
+            "Condition": "Disease",
+            "outcome": "Outcome",
+        })[
+            [
+                "Analysis", "Disease", "Stratum", "Outcome", "n", "Group 1 n", "Group 2 n",
+                "Standardized β (95% CI)", "Median percentile (IQR)", "P value", "Bonferroni p value",
+            ]
+        ]
+        exp_b.to_csv(OUTPUT_STRATA_CSV, index=False)
+        print(f"Wrote gene & consequence table to {OUTPUT_STRATA_CSV}")
 
 
 if __name__ == "__main__":

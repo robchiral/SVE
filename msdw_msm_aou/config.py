@@ -17,6 +17,62 @@ TARGET_DISEASES = [
     "von willebrand disease",
 ]
 
+# MSM ICD-10 codes that are broad/nonspecific for case-control evaluation
+# (I42.8 other cardiomyopathies, I49.8 other cardiac arrhythmias, Z15.09 other neoplasm susceptibility).
+MSM_NONSPECIFIC_ICD10_DISEASES = frozenset({
+    "arrhythmogenic right ventricular cardiomyopathy",
+    "brugada syndrome",
+    "hereditary nonpolyposis colon cancer",
+})
+
+# Clinical onset categories for age-association validation.
+DISEASE_ONSET_GROUP = {
+    "hereditary spherocytosis": "Early / congenital onset",
+    "marfan syndrome": "Early / congenital onset",
+    "neurofibromatosis type 1": "Early / congenital onset",
+    "von willebrand disease": "Early / congenital onset",
+    "arrhythmogenic right ventricular cardiomyopathy": "Adult-progressive onset",
+    "autosomal dominant polycystic kidney disease": "Adult-progressive onset",
+    "brugada syndrome": "Adult-progressive onset",
+    "familial dilated cardiomyopathy": "Adult-progressive onset",
+    "familial hypercholesterolemia": "Adult-progressive onset",
+    "familial hypertrophic cardiomyopathy": "Adult-progressive onset",
+    "hereditary hemorrhagic telangiectasia": "Adult-progressive onset",
+    "hereditary nonpolyposis colon cancer": "Adult-progressive onset",
+}
+
+# Literature-established clinical penetrance tiers for carrier-level ordering.
+# Ordered from highest to lowest typical adult clinical penetrance across AD Mendelian conditions.
+DISEASE_PENETRANCE_TIER = {
+    "neurofibromatosis type 1": "High penetrance",
+    "marfan syndrome": "High penetrance",
+    "hereditary hemorrhagic telangiectasia": "High penetrance",
+    "autosomal dominant polycystic kidney disease": "High penetrance",
+    "familial hypercholesterolemia": "High penetrance",
+    "hereditary spherocytosis": "Moderate penetrance",
+    "hereditary nonpolyposis colon cancer": "Moderate penetrance",
+    "familial hypertrophic cardiomyopathy": "Moderate penetrance",
+    "arrhythmogenic right ventricular cardiomyopathy": "Low / incomplete penetrance",
+    "familial dilated cardiomyopathy": "Low / incomplete penetrance",
+    "brugada syndrome": "Low / incomplete penetrance",
+    "von willebrand disease": "Low / incomplete penetrance",
+}
+
+DISEASE_PENETRANCE_ORDER = [
+    "neurofibromatosis type 1",
+    "marfan syndrome",
+    "hereditary hemorrhagic telangiectasia",
+    "autosomal dominant polycystic kidney disease",
+    "familial hypercholesterolemia",
+    "hereditary spherocytosis",
+    "hereditary nonpolyposis colon cancer",
+    "familial hypertrophic cardiomyopathy",
+    "arrhythmogenic right ventricular cardiomyopathy",
+    "familial dilated cardiomyopathy",
+    "brugada syndrome",
+    "von willebrand disease",
+]
+
 # n_pos_CO cohort quality filter: enabled only for these conditions (always on).
 MIN_N_POS_CO_CONDITIONS = frozenset({
     "familial hypercholesterolemia",
@@ -48,10 +104,6 @@ MSDW_RESULTS_TABLES_DIR = os.getenv(
     "MSDW_RESULTS_TABLES_DIR",
     os.path.join(MSDW_RESULTS_DIR, "tables"),
 )
-MSDW_RESULTS_PLOTS_DIR = os.getenv(
-    "MSDW_RESULTS_PLOTS_DIR",
-    os.path.join(MSDW_RESULTS_DIR, "plots"),
-)
 
 # --- MSM & AoU Profiles ---
 
@@ -61,7 +113,6 @@ _HERE = Path(__file__).resolve().parent
 def _msm_profile() -> dict:
     data = _HERE / "msm"
     tables = _HERE / "msm/results/tables"
-    plots = _HERE / "msm/results/plots"
     data_out = _HERE / "msm/results/data"
     return {
         "name": "msm",
@@ -84,25 +135,22 @@ def _msm_profile() -> dict:
         "predictions": data_out / "msm_predictions.parquet",
         "predictions_old": data_out / "msm_predictions_old.parquet",
         "out_00_results": tables / "00_model_performance_summary.csv",
-        "out_00_plot": plots / "00_model_performance.png",
         "out_01_csv": tables / "01_descriptive_statistics.csv",
         "out_02_csv": tables / "02_carrier_associations_regressions.csv",
-        "out_02_plot": plots / "02_carrier_associations_regression_overall.png",
+        "out_02b_util_csv": tables / "02b_utilization_sensitivity.csv",
         "out_03_csv": tables / "03_lab_associations.csv",
-        "out_03_plot": plots / "03_lab_associations_plot.png",
         "out_04_csv": tables / "04_ml_prediction_phenotype_regressions.csv",
-        "out_04_plot": plots / "04_ml_prediction_phenotype_regression_overall.png",
         "out_05_csv": tables / "05_variable_expressivity.csv",
-        "out_05_plot": plots / "05_variable_expressivity.png",
         "out_06_csv": tables / "06_expressivity_distribution.csv",
-        "out_06_plot": plots / "06_expressivity_distribution.png",
+        "out_06b_strata_csv": tables / "06b_gene_consequence_expressivity.csv",
         "out_07_csv": tables / "07_expressivity_overlap.csv",
         "out_08_csv": tables / "08_socioeconomic_associations.csv",
         "out_08_kw_csv": tables / "08_socioeconomic_associations_kw.csv",
-        "out_08_forest_plot": plots / "08_socioeconomic_associations_forest.png",
         "out_09_csv": tables / "09_longitudinal_change.csv",
-        "out_09_plot": plots / "09_longitudinal_change.png",
         "out_10_csv": tables / "10_clinical_carrier_extremes.csv",
+        "out_12_variant_counts_csv": tables / "12_variant_counts.csv",
+        "out_12_carrier_case_counts_csv": tables / "12_carrier_case_counts.csv",
+        "out_13_variant_catalog_csv": tables / "13_variant_expressivity_catalog.csv",
     }
 
 
@@ -130,25 +178,22 @@ def _aou_profile() -> dict:
         "predictions": root / "ml/predictions.parquet",
         "predictions_old": root / "ml/predictions_old.parquet",
         "out_00_results": out / "00_model_performance_summary.csv",
-        "out_00_plot": out / "00_model_performance.png",
         "out_01_csv": out / "01_descriptive_statistics.csv",
         "out_02_csv": out / "02_carrier_associations_regressions.csv",
-        "out_02_plot": out / "02_carrier_associations_regression_overall.png",
+        "out_02b_util_csv": out / "02b_utilization_sensitivity.csv",
         "out_03_csv": out / "03_lab_associations.csv",
-        "out_03_plot": out / "03_lab_associations_plot.png",
         "out_04_csv": out / "04_ml_prediction_phenotype_regressions.csv",
-        "out_04_plot": out / "04_ml_prediction_phenotype_regression_overall.png",
         "out_05_csv": out / "05_variable_expressivity.csv",
-        "out_05_plot": out / "05_variable_expressivity.png",
         "out_06_csv": out / "06_expressivity_distribution.csv",
-        "out_06_plot": out / "06_expressivity_distribution.png",
+        "out_06b_strata_csv": out / "06b_gene_consequence_expressivity.csv",
         "out_07_csv": out / "07_expressivity_overlap.csv",
         "out_08_csv": out / "08_socioeconomic_associations.csv",
         "out_08_kw_csv": out / "08_socioeconomic_associations_kw.csv",
-        "out_08_forest_plot": out / "08_socioeconomic_associations_forest.png",
         "out_09_csv": out / "09_longitudinal_change.csv",
-        "out_09_plot": out / "09_longitudinal_change.png",
         "out_10_csv": out / "10_clinical_carrier_extremes.csv",
+        "out_12_variant_counts_csv": out / "12_variant_counts.csv",
+        "out_12_carrier_case_counts_csv": out / "12_carrier_case_counts.csv",
+        "out_13_variant_catalog_csv": out / "13_variant_expressivity_catalog.csv",
     }
 
 

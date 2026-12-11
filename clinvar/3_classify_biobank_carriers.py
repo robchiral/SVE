@@ -17,6 +17,9 @@ class VariantInfo:
     clnsig_label: str
     sources: Set[str]
     consequence_category: str
+    chrom: str = ""
+    pos: int = -1
+    indel_delta: int = 0
 
 
 @dataclass
@@ -135,6 +138,14 @@ def load_variant_map(
                 continue
 
         consequence_category = (row.get("CONSEQUENCE_CATEGORY") or "other").strip()
+        chrom = parse_var_chrom(row.get("CHROM") or var_id)
+        try:
+            pos_int = int(str(row.get("POS") or "").strip())
+        except ValueError:
+            pos_int = -1
+        ref_s = (row.get("CLINVAR_REF") or "").strip()
+        alt_s = (row.get("CLINVAR_ALT") or "").strip()
+        indel_delta = len(alt_s) - len(ref_s) if ref_s and alt_s else 0
 
         info = variant_map.get(var_id)
         if info is None:
@@ -145,6 +156,9 @@ def load_variant_map(
                 clnsig_label=label,
                 sources=set(),
                 consequence_category=consequence_category,
+                chrom=chrom,
+                pos=pos_int,
+                indel_delta=indel_delta,
             )
             variant_map[var_id] = info
         info.diseases.update(diseases)
@@ -462,6 +476,11 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
             f" excluded {len(excluded_by_observed_af)} variants > {args.max_observed_af}"
         )
 
+    # Collect eligible carrier calls first so we can filter out in-frame split-MNV
+    # pairs of non-ClinVar pLOF indels within <=10 bp in the same participant & gene.
+    carrier_calls: List[Tuple[str, ParticipantInfo, VariantInfo, float]] = []
+    sample_lof_indels: Dict[Tuple[str, str], List[Tuple[int, int, str]]] = defaultdict(list)
+
     for row in iter_rows(Path(args.sparse)):
         if len(row) < 3:
             continue
@@ -485,6 +504,45 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
         sample_info = cohort.lookup_map.get(sample_id)
         if sample_info is None:
             continue
+        carrier_calls.append((var_id, sample_info, info, alt_count))
+        if (
+            "clinvar" not in info.sources
+            and "lof" in info.sources
+            and info.indel_delta != 0
+            and info.indel_delta % 3 != 0
+            and info.pos >= 0
+        ):
+            for gene in info.genes:
+                sample_lof_indels[(sample_info.output_id, gene)].append(
+                    (info.pos, info.indel_delta, var_id)
+                )
+
+    inframe_mnv_exclusions: Set[Tuple[str, str]] = set()
+    for (output_id, _gene), items in sample_lof_indels.items():
+        if len(items) < 2:
+            continue
+        items_sorted = sorted(items, key=lambda x: x[0])
+        i = 0
+        while i < len(items_sorted):
+            j = i + 1
+            cluster = [items_sorted[i]]
+            while j < len(items_sorted) and items_sorted[j][0] - items_sorted[j - 1][0] <= 10:
+                cluster.append(items_sorted[j])
+                j += 1
+            if len(cluster) >= 2 and sum(c[1] for c in cluster) % 3 == 0:
+                for _, _, vid in cluster:
+                    inframe_mnv_exclusions.add((output_id, vid))
+            i = j
+
+    if inframe_mnv_exclusions:
+        print(
+            f"In-frame split-MNV pLOF filter: excluded {len(inframe_mnv_exclusions)} "
+            f"carrier-variant calls across {len({o for o, _ in inframe_mnv_exclusions})} participants"
+        )
+
+    for var_id, sample_info, info, alt_count in carrier_calls:
+        if (sample_info.output_id, var_id) in inframe_mnv_exclusions:
+            continue
         path_class = pathogenicity_class(info.clnsig_label)
         if path_class == "plp":
             for disease in info.diseases:
@@ -506,6 +564,7 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
             path_class = pathogenicity_class(info.clnsig_label)
             status = combined_status(genetic_status, path_class)
             status_value = status_rank(status)
+            plp_src = "clinvar" if "clinvar" in info.sources else "lof"
             if entry is None:
                 entry = {
                     "max_alt": alt_count,
@@ -519,6 +578,7 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
                     "plp_variants": {var_id} if path_class == "plp" else set(),
                     "plp_consequences": {info.consequence_category} if path_class == "plp" else set(),
                     "plp_genes": set(info.genes) if path_class == "plp" else set(),
+                    "plp_sources": {plp_src} if path_class == "plp" else set(),
                 }
                 sample_disease[key] = entry
             else:
@@ -537,6 +597,7 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
                     entry["plp_variants"].add(var_id)
                     entry["plp_consequences"].add(info.consequence_category)
                     entry["plp_genes"].update(info.genes)
+                    entry["plp_sources"].add(plp_src)
 
     plp_counts: Dict[str, int] = defaultdict(int)
     vus_counts: Dict[str, int] = defaultdict(int)
@@ -557,7 +618,7 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
     with open(out_path, "w", encoding="utf-8") as out_handle:
         out_handle.write(
             f"{spec.output_id_column}\tDISEASE\tGENETIC_STATUS\t"
-            "PATHOGENICITY_CLASS\tPLP_VARIANTS\tPLP_CONSEQUENCES\tPLP_GENES\n"
+            "PATHOGENICITY_CLASS\tPLP_VARIANTS\tPLP_CONSEQUENCES\tPLP_GENES\tPLP_SOURCES\n"
         )
         for info in cohort.participants:
             for disease in diseases:
@@ -569,6 +630,7 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
                     plp_variants_out = "|".join(sorted(entry["plp_variants"]))
                     plp_consequences_out = "|".join(sorted(entry["plp_consequences"]))
                     plp_genes_out = "|".join(sorted(entry["plp_genes"]))
+                    plp_sources_out = "|".join(sorted(entry["plp_sources"]))
                     if path_class == "plp":
                         plp_counts[disease] += 1
                     if path_class == "vus":
@@ -581,9 +643,11 @@ def run_classifier(args: argparse.Namespace, spec: DatasetSpec) -> None:
                     plp_variants_out = ""
                     plp_consequences_out = ""
                     plp_genes_out = ""
+                    plp_sources_out = ""
                 out_handle.write(
                     f"{info.output_id}\t{disease}\t"
-                    f"{genetic_status}\t{path_class}\t{plp_variants_out}\t{plp_consequences_out}\t{plp_genes_out}\n"
+                    f"{genetic_status}\t{path_class}\t{plp_variants_out}\t"
+                    f"{plp_consequences_out}\t{plp_genes_out}\t{plp_sources_out}\n"
                 )
 
     summary_df = pd.DataFrame(

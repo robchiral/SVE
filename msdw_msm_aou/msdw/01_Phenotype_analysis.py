@@ -5,28 +5,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import textwrap
-
-import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
-import seaborn as sns
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
 from config import MSDW_ESSENTIAL_COHORT_PATH, TARGET_DISEASES
 from utils import (
-    PUBLICATION_COLORS,
     add_fdr_columns,
     apply_display_names,
-    apply_publication_style,
-    compact_legend_kwargs,
     condition_sort_key,
-    display_condition_name,
-    display_feature_name,
-    display_lab_name,
     format_count_column,
     format_number_column,
     format_p_column,
@@ -34,12 +22,8 @@ from utils import (
     load_case_control_outcomes,
     load_prediction_cohorts,
     rename_publication_columns,
-    report_plot_path,
     report_table_path,
-    save_figure,
 )
-
-apply_publication_style()
 
 LAB_UNITS = {
     'ldl_chol': 'mg/dL', 'apob': 'mg/dL', 'lp_a': 'mg/dL', 'triglycerides': 'mg/dL',
@@ -116,26 +100,8 @@ def _sort_and_export(df, sort_cols, ascending, display_map, output_path):
 def analyze_severity_correlations(phenotypes, labs, disease_lab):
     print("\n--- Severity Metric Correlations ---")
 
-    heatmap_label_map = {
-        'total_hpo_pct': 'HPO phenotype burden', 'total_util_pct': 'Healthcare utilization burden',
-        'overall_pct': 'Composite burden', 'uacr': 'Urine ACR',
-        'qtc_interval': 'QTc interval', 'ejection_fraction': 'Ejection fraction',
-        'ntprobnp': 'NT-proBNP', 'trop_i': 'Troponin I', 'trop_i_hs': 'hs-troponin I',
-        'transferrin_sat': 'Transferrin saturation',
-        'factor8_activity_coag': 'Factor VIII activity',
-        'factor8_activity_chromo': 'Factor VIII activity',
-        'vwf_ag': 'VWF antigen', 'vwf_rcof': 'VWF ristocetin cofactor',
-    }
-
-    def compact_heatmap_label(value):
-        if value is None or pd.isna(value):
-            return value
-        return heatmap_label_map.get(str(value), display_feature_name(value))
-
     labs_by_condition = {cond: grp for cond, grp in labs.groupby('Condition')}
     core_metrics = ['total_hpo_pct', 'total_util_pct', 'overall_pct']
-
-    plot_data = []
     summary_rows = []
 
     for disease in phenotypes['Condition'].unique():
@@ -171,14 +137,9 @@ def analyze_severity_correlations(phenotypes, labs, disease_lab):
         lower_pvals = pval_df.values[lower_i, lower_j]
         valid_mask = ~np.isnan(lower_pvals)
 
-        qval_matrix = np.full(pval_df.shape, np.nan)
         if valid_mask.any():
             _, qvals, _, _ = multipletests(lower_pvals[valid_mask], alpha=0.05, method='bonferroni')
             valid_i, valid_j = lower_i[valid_mask], lower_j[valid_mask]
-            qval_matrix[valid_i, valid_j] = qvals
-            qval_matrix[valid_j, valid_i] = qvals
-            np.fill_diagonal(qval_matrix, 0.0)
-
             for idx, qval in enumerate(qvals):
                 ri, ci = valid_i[idx], valid_j[idx]
                 summary_rows.append({
@@ -190,20 +151,6 @@ def analyze_severity_correlations(phenotypes, labs, disease_lab):
                     'P_Value': pval_df.iat[ri, ci],
                     'q_value': qval,
                 })
-
-        qval_df = pd.DataFrame(qval_matrix, index=pval_df.index, columns=pval_df.columns)
-        corr_df[qval_df >= 0.05] = np.nan
-
-        temp = corr_df.copy()
-        np.fill_diagonal(temp.values, np.nan)
-        non_empty_cols = temp.columns[~temp.isna().all()]
-
-        if len(non_empty_cols) > 0:
-            plot_data.append({
-                'disease': disease,
-                'corr_df': corr_df.loc[non_empty_cols, non_empty_cols],
-                'n_cases': len(disease_df),
-            })
 
     if summary_rows:
         corr_df = pd.DataFrame(summary_rows)
@@ -218,118 +165,6 @@ def analyze_severity_correlations(phenotypes, labs, disease_lab):
             display_map={'Disease': 'condition', 'Feature_1': 'feature', 'Feature_2': 'feature'},
             output_path=report_table_path("01_phenotype_correlation_results.csv"),
         )
-
-    if not plot_data:
-        print("No significant correlations found for any disease.")
-        return
-
-    plot_data = sorted(plot_data, key=lambda d: condition_sort_key(d['disease']))
-
-    n_plots = len(plot_data)
-    n_cols = 3
-    n_rows = max(1, (n_plots + n_cols - 1) // n_cols)
-
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(19.5, 4.9 * n_rows), constrained_layout=True)
-    fig.set_constrained_layout_pads(w_pad=0.02, h_pad=0.04, wspace=0.03, hspace=0.06)
-    axes = np.atleast_1d(axes).ravel()
-    used_axes = []
-
-    for i, data in enumerate(plot_data):
-        ax = axes[i]
-        used_axes.append(ax)
-        corr_plot = data['corr_df'].copy()
-        
-        disease = data['disease']
-        rel_labs = disease_lab[disease_lab['disease'] == disease]
-
-        def _fmt(n):
-            lbl = compact_heatmap_label(n)
-            mask = rel_labs['lab'] == n
-            if mask.any():
-                agg = rel_labs.loc[mask, 'aggregation'].iloc[0]
-                return f"{lbl} ({agg})"
-            return lbl
-
-        corr_plot.index = [_fmt(n) for n in corr_plot.index]
-        corr_plot.columns = [_fmt(n) for n in corr_plot.columns]
-
-        # Drop the empty top row and rightmost column produced by upper-triangle masking
-        if len(corr_plot) > 1:
-            corr_plot = corr_plot.iloc[1:, :-1]
-        mask_plot = np.triu(np.ones_like(corr_plot, dtype=bool), k=1)
-
-        sns.heatmap(
-            corr_plot, annot=True, cmap='coolwarm', vmin=-1, vmax=1, center=0,
-            ax=ax, fmt='.2f', mask=mask_plot, square=False, cbar=False,
-            linewidths=0.5, linecolor='white', annot_kws={'fontsize': 11.5},
-        )
-
-        title_text = display_condition_name(data['disease'])
-        ax.set_title(f"{title_text} (n = {data['n_cases']})", pad=4)
-        ax.set_xticklabels(
-            [textwrap.fill(l, width=12) for l in corr_plot.columns],
-            rotation=35, ha='right', rotation_mode='anchor',
-        )
-        ax.set_yticklabels(
-            [textwrap.fill(l, width=14) for l in corr_plot.index],
-            rotation=0, va='center', ha='right',
-        )
-        ax.tick_params(axis='x', pad=0.5)
-        ax.tick_params(axis='y', pad=2)
-
-    for j in range(i + 1, len(axes)):
-        axes[j].axis('off')
-
-    sm = plt.cm.ScalarMappable(cmap='coolwarm', norm=plt.Normalize(vmin=-1, vmax=1))
-    sm.set_array([])
-    cbar = fig.colorbar(sm, ax=used_axes, fraction=0.015, pad=0.02, shrink=0.8)
-    cbar.set_label("Spearman rho")
-    cbar.outline.set_visible(False)
-
-    output_path = report_plot_path("01_phenotype_correlations.png")
-    save_figure(fig, output_path)
-    plt.close(fig)
-    print(f"Correlation plot saved to {output_path} with {n_plots} diseases.")
-
-
-def plot_forest(results_df):
-    sig_df = results_df[results_df['FDR'] < 0.05].copy()
-    if sig_df.empty:
-        print("No significant results to plot.")
-        return
-
-    sig_df['Label'] = sig_df.apply(
-        lambda r: f"{display_condition_name(r['Disease'])} / {display_lab_name(r['Lab'])} ({r['Aggregation']})", axis=1,
-    )
-    sig_df['abs_d'] = sig_df['Cohens_d'].abs()
-    sig_df = sig_df.sort_values(['abs_d', 'Label'], ascending=[False, True], kind='stable')
-
-    fig, ax = plt.subplots(figsize=(12, max(8, len(sig_df) * 0.3)))
-    colors = [
-        PUBLICATION_COLORS['case'] if d > 0 else PUBLICATION_COLORS['control']
-        for d in sig_df['Cohens_d']
-    ]
-    ax.barh(range(len(sig_df)), sig_df['Cohens_d'], color=colors, alpha=0.85)
-    ax.set_yticks(range(len(sig_df)))
-    ax.set_yticklabels(sig_df['Label'])
-    ax.invert_yaxis()
-
-    ax.axvline(0, color='black', linestyle='-', linewidth=1.0)
-
-    ax.set_xlabel("Cohen's d")
-    ax.set_title("Significant case-control lab differences")
-    ax.grid(axis='x', linestyle='--', alpha=0.25)
-    ax.legend(
-        handles=[
-            Patch(facecolor=PUBLICATION_COLORS['case'], alpha=0.85, label='Cases > controls'),
-            Patch(facecolor=PUBLICATION_COLORS['control'], alpha=0.85, label='Cases < controls'),
-        ],
-        **compact_legend_kwargs(loc='lower right', title="Direction"),
-    )
-
-    fig.tight_layout()
-    save_figure(fig, report_plot_path("01_case_control_effects.png"))
-    plt.close(fig)
 
 
 def analyze_case_control_labs(labs, disease_lab):
@@ -369,7 +204,6 @@ def analyze_case_control_labs(labs, disease_lab):
     results_df = pd.DataFrame(results).dropna(subset=['P_value'])
     results_df = add_fdr_columns(results_df, p_col='P_value', q_col='FDR')
 
-    plot_forest(results_df)
     export_df = results_df.copy()
     for col in ['N_Cases', 'N_Controls']:
         export_df[col] = format_count_column(export_df[col])
@@ -471,6 +305,29 @@ def generate_descriptive_table(phenotypes):
             'Composite burden': _fmt_median_iqr(subset_df['overall_pct'].dropna(), decimals=2),
         }
 
+    POOLED_LABEL = 'All diseases (pooled)'
+
+    def _pooled_row(subset_label, ids):
+        """Summarize unique participants without disease-specific burden columns.
+
+        Burden metrics are percentile-scaled within disease, so they are not
+        poolable across diseases and are left blank.
+        """
+        sub_demog = demog[demog['PERSON_ID'].isin(pd.Index(ids).unique())]
+        return {
+            'Disease': POOLED_LABEL,
+            'Subset': subset_label,
+            'n': len(sub_demog),
+            'Age': _fmt_median_iqr(sub_demog['age'].dropna(), decimals=1),
+            'Female (%)': f"{sub_demog['is_female'].mean() * 100:.1f}" if len(sub_demog) else '',
+            'Years followed': _fmt_median_iqr(sub_demog['years_followed'].dropna(), decimals=1),
+            'HPO phenotype burden': '',
+            'Healthcare utilization burden': '',
+            'Composite burden': '',
+        }
+
+    ml_eligible_ids = []
+
     rows = []
     for disease in sorted(TARGET_DISEASES, key=condition_sort_key):
         disease_cases = phenotypes[phenotypes['Condition'] == disease]
@@ -491,6 +348,7 @@ def generate_descriptive_table(phenotypes):
             _, matched_df = load_prediction_cohorts(disease_name=disease)
             ml_cases = matched_df[matched_df['status'] == 1]
             ml_case_n = len(ml_cases)
+            ml_eligible_ids.append(ml_cases['PERSON_ID'])
             ml_demog = ml_cases[['PERSON_ID']].merge(demog, on='PERSON_ID', how='inner')
             ml_phenotypes = ml_cases[['PERSON_ID']].merge(
                 disease_cases[
@@ -515,8 +373,21 @@ def generate_descriptive_table(phenotypes):
         row.update(_phenotype_summary(ml_phenotypes))
         rows.append(row)
 
+    target_cases = phenotypes[phenotypes['Condition'].isin(TARGET_DISEASES)]
+    pooled_rows = [
+        _pooled_row('Full analysis cohort', demog['PERSON_ID']),
+        _pooled_row('Diagnosis code, any disease', target_cases['PERSON_ID']),
+        _pooled_row(
+            'ML-eligible diagnosis code, any disease',
+            pd.concat(ml_eligible_ids) if ml_eligible_ids else pd.Series(dtype=object),
+        ),
+    ]
+
     result_df = pd.DataFrame(rows)
     result_df = apply_display_names(result_df, {'Disease': 'condition'})
+    result_df = pd.concat(
+        [pd.DataFrame(pooled_rows), result_df], ignore_index=True
+    )[result_df.columns]
 
     output_table = report_table_path("01_descriptive_statistics.csv")
     result_df.to_csv(output_table, index=False)
@@ -604,126 +475,6 @@ def analyze_case_control_phenotypes(phenotypes):
     df_res = rename_publication_columns(df_res)
     df_res.to_csv(output_path, index=False)
     print(f"Case vs Control Phenotypes saved to {output_path}")
-
-    if distribution_rows:
-        plot_overall_phenotype_distributions(pd.DataFrame(distribution_rows))
-
-
-def plot_overall_phenotype_distributions(stats_df):
-    stats_df = stats_df[stats_df['n'] >= 5].copy()
-    if stats_df.empty:
-        print("No composite burden distributions to plot.")
-        return
-
-    order = sorted(stats_df['Disease'].unique(), key=condition_sort_key)
-    y_pos = {cond: i for i, cond in enumerate(order)}
-    group_order = ['Cases', 'Controls']
-    group_offsets = {'Cases': -0.13, 'Controls': 0.13}
-    group_colors = {
-        'Cases': PUBLICATION_COLORS['case'],
-        'Controls': PUBLICATION_COLORS['control'],
-    }
-
-    fig, ax = plt.subplots(figsize=(10, max(4, 0.45 * len(order) + 1.5)))
-
-    def _violin_sample(values, disease, group, max_points=5000):
-        values = np.asarray(values, dtype=float)
-        values = values[np.isfinite(values)]
-        if len(values) <= max_points:
-            return values
-        seed = sum((i + 1) * ord(char) for i, char in enumerate(f"{disease}:{group}"))
-        rng = np.random.default_rng(seed)
-        return rng.choice(values, size=max_points, replace=False)
-
-    for group in group_order:
-        group_df = stats_df[stats_df['Group'] == group].set_index('Disease')
-        medians, lowers, uppers, ys = [], [], [], []
-        for disease in order:
-            if disease not in group_df.index:
-                continue
-            row = group_df.loc[disease]
-            y = y_pos[disease] + group_offsets[group]
-            plot_values = _violin_sample(row['values'], disease, group)
-            if len(plot_values) >= 2 and np.nanmax(plot_values) > np.nanmin(plot_values):
-                violin = ax.violinplot(
-                    [plot_values],
-                    positions=[y],
-                    vert=False,
-                    widths=0.18,
-                    showmeans=False,
-                    showmedians=False,
-                    showextrema=False,
-                )
-                for body in violin['bodies']:
-                    body.set_facecolor(group_colors[group])
-                    body.set_edgecolor(group_colors[group])
-                    body.set_alpha(0.28)
-                    body.set_linewidth(0.8)
-                    body.set_zorder(2)
-            else:
-                ax.vlines(
-                    row['median'],
-                    y - 0.08,
-                    y + 0.08,
-                    color=group_colors[group],
-                    alpha=0.25,
-                    linewidth=4,
-                    zorder=2,
-                )
-            medians.append(row['median'])
-            lowers.append(row['iqr_lower'])
-            uppers.append(row['iqr_upper'])
-            ys.append(y)
-
-        if not medians:
-            continue
-
-        med_arr = np.array(medians, dtype=float)
-        xerr = np.vstack([
-            med_arr - np.array(lowers, dtype=float),
-            np.array(uppers, dtype=float) - med_arr,
-        ])
-        ax.errorbar(
-            med_arr,
-            ys,
-            xerr=xerr,
-            fmt='x',
-            color=group_colors[group],
-            ecolor=group_colors[group],
-            capsize=0,
-            label=group,
-            zorder=4,
-        )
-
-    ax.set_yticks(list(range(len(order))))
-    ax.set_yticklabels([display_condition_name(c) for c in order])
-    ax.invert_yaxis()
-    ax.set_xlabel("Composite burden")
-    ax.set_ylabel("")
-    ax.set_xlim(-0.02, 1.02)
-    ax.grid(axis="x", linestyle="--", alpha=0.3)
-    ax.grid(axis="y", visible=False)
-    legend_handles = [
-        Line2D(
-            [0], [0],
-            marker="s",
-            linestyle="",
-            color=group_colors[group],
-            markerfacecolor=group_colors[group],
-            markeredgecolor=group_colors[group],
-            markersize=5,
-            label=group,
-        )
-        for group in group_order
-    ]
-    ax.legend(
-        handles=legend_handles,
-        **compact_legend_kwargs(loc="upper left", handlelength=0.8),
-    )
-    fig.tight_layout()
-    save_figure(fig, report_plot_path("01_overall_phenotype_distributions.png"))
-    plt.close(fig)
-    print("Composite burden distribution plot saved.")
 
 
 def main():

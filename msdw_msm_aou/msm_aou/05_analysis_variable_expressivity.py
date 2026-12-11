@@ -1,9 +1,6 @@
 import sys
 from pathlib import Path
 
-import matplotlib as mpl
-mpl.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
@@ -15,26 +12,17 @@ from config import parse_dataset_arg
 from utils import (
     add_fdr_columns,
     apply_display_names,
-    apply_publication_style,
-    compact_legend_kwargs,
     condition_sort_key,
-    display_condition_name,
-    forest_disease_order,
     format_count_column,
     format_count_column_masked,
     format_number_column,
     format_p_column,
-    save_figure,
 )
 
 OUTCOMES = ["prediction", "overall_pct"]
-OUTCOME_LABELS = {
-    "prediction": "Predicted expressivity",
-    "overall_pct": "Composite burden",
-}
-OUTCOME_COLORS = {
-    "prediction": "#4E79A7",
-    "overall_pct": "#E15759",
+DISPERSION_COL = {
+    "prediction": "prediction_pct",
+    "overall_pct": "overall_pct",
 }
 MIN_GENOTYPE_SIZE = 2
 MIN_DISPERSION_GENOTYPE_SIZE = 5
@@ -52,9 +40,6 @@ PREDICTIONS_PATH = CFG["predictions"]
 STATUS_PATH = CFG["status"]
 PHENOTYPES = CFG["phenotypes"]
 OUTPUT_CSV = CFG["out_05_csv"]
-OUTPUT_PLOT = CFG["out_05_plot"]
-
-apply_publication_style()
 
 
 def load_inputs() -> pd.DataFrame:
@@ -68,7 +53,7 @@ def load_inputs() -> pd.DataFrame:
 
     predictions = pd.read_parquet(
         PREDICTIONS_PATH,
-        columns=[ID, "Condition", "prediction"],
+        columns=[ID, "Condition", "prediction", "prediction_pct"],
     )
 
     status = pd.read_parquet(
@@ -86,7 +71,7 @@ def load_inputs() -> pd.DataFrame:
     df = df.merge(status, on=[ID, "Condition"], how="left")
     df = df.merge(phenotypes, on=[ID, "Condition"], how="left")
 
-    for col in ["prediction", "overall_pct", "case_status"]:
+    for col in ["prediction", "prediction_pct", "overall_pct", "case_status"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
     return df
@@ -184,7 +169,8 @@ def run_analysis(df: pd.DataFrame) -> pd.DataFrame:
     for condition in sorted(df["Condition"].unique(), key=condition_sort_key):
         cond_df = df[df["Condition"] == condition].copy()
         for outcome in OUTCOMES:
-            subset = cond_df.dropna(subset=[outcome, "PLP_VARIANTS"])
+            dispersion_col = DISPERSION_COL[outcome]
+            subset = cond_df.dropna(subset=[outcome, dispersion_col, "PLP_VARIANTS"])
             if subset.empty:
                 continue
 
@@ -192,7 +178,7 @@ def run_analysis(df: pd.DataFrame) -> pd.DataFrame:
             multi_genotypes = genotype_counts[genotype_counts >= MIN_GENOTYPE_SIZE].index
             n_singletons = int((genotype_counts < MIN_GENOTYPE_SIZE).sum())
             n_singleton_carriers = int(genotype_counts[genotype_counts < MIN_GENOTYPE_SIZE].sum())
-            dispersion_fields = compute_within_genotype_dispersion(subset, outcome)
+            dispersion_fields = compute_within_genotype_dispersion(subset, dispersion_col)
 
             analysis_df = subset[subset["PLP_VARIANTS"].isin(multi_genotypes)].copy()
             n_genotypes = len(multi_genotypes)
@@ -240,102 +226,8 @@ def run_analysis(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(results)
 
 
-def plot_results(results_df: pd.DataFrame, output_path: Path) -> None:
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
-
-    plot_df = results_df[results_df["eta_squared"].notna()].copy()
-    if plot_df.empty:
-        return
-
-    fig, axes = plt.subplots(1, len(OUTCOMES), figsize=(12, 5), sharey=True)
-    if len(OUTCOMES) == 1:
-        axes = [axes]
-
-    order = forest_disease_order(plot_df["Condition"].unique())
-    y_pos = np.arange(len(order))
-
-    for ax, outcome in zip(axes, OUTCOMES):
-        outcome_df = plot_df[plot_df["outcome"] == outcome].set_index("Condition")
-        eta2_vals = []
-        null_vals = []
-        colors = []
-        for condition in order:
-            if condition in outcome_df.index:
-                row = outcome_df.loc[condition]
-                eta2_vals.append(row["eta_squared"])
-                q = row.get("q_value", np.nan)
-                is_sig = pd.notna(q) and q < 0.05
-                colors.append(OUTCOME_COLORS[outcome] if is_sig else "#AAAAAA")
-                null_vals.append(float(row.get("null_eta2", np.nan)))
-            else:
-                eta2_vals.append(np.nan)
-                colors.append("#AAAAAA")
-                null_vals.append(np.nan)
-
-        eta2_arr = np.array(eta2_vals, dtype=float)
-        null_arr = np.array(null_vals, dtype=float)
-
-        ax.barh(y_pos, eta2_arr, color=colors, height=0.6, edgecolor="white")
-
-        for i in range(len(order)):
-            null = null_arr[i]
-            if np.isfinite(null):
-                ax.vlines(null, i - 0.32, i + 0.32, colors="black", linewidth=1.2,
-                          linestyles="dashed", zorder=4)
-
-        for i, condition in enumerate(order):
-            if condition in outcome_df.index:
-                row = outcome_df.loc[condition]
-                n = int(row["n_carriers_analyzed"])
-                g = int(row["n_genotypes"])
-                eta2 = eta2_arr[i]
-                x_ref = eta2 if np.isfinite(eta2) else 0.0
-                if IS_AOU and n < 20:
-                    annotation = "n<20, g<20"
-                else:
-                    annotation = f"n={n}, g={g}"
-                ax.text(
-                    x_ref + 0.012,
-                    i,
-                    annotation,
-                    va="center",
-                    fontsize=8,
-                    color="#555555",
-                )
-
-        finite_x = np.concatenate([
-            eta2_arr[np.isfinite(eta2_arr)],
-            null_arr[np.isfinite(null_arr)],
-        ])
-        x_max = float(np.max(finite_x)) if len(finite_x) > 0 else 1.0
-        ax.set_xlim(0, x_max + 0.22)
-
-        ax.set_yticks(y_pos)
-        ax.set_yticklabels([display_condition_name(c) for c in order])
-        ax.set_xlabel("Unadjusted one-way ANOVA R\u00b2 (\u03b7\u00b2)")
-        ax.set_title(OUTCOME_LABELS.get(outcome, outcome))
-        ax.axvline(0, color="black", linewidth=0.5)
-        ax.grid(axis="x", linestyle="--", alpha=0.3)
-
-        legend_elements = [
-            Patch(facecolor=OUTCOME_COLORS[outcome], label="Bonferroni p < 0.05"),
-            Patch(facecolor="#AAAAAA", label="Not significant"),
-            Line2D([0], [0], color="black", linewidth=1.5, linestyle="dashed", label="Null \u03b7\u00b2"),
-        ]
-        ax.legend(
-            handles=legend_elements,
-            **compact_legend_kwargs(loc="lower right"),
-        )
-
-    fig.tight_layout()
-    save_figure(fig, output_path)
-    plt.close(fig)
-
-
 def main() -> None:
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PLOT.parent.mkdir(parents=True, exist_ok=True)
 
     print("Loading data...")
     df = load_inputs()
@@ -414,9 +306,6 @@ def main() -> None:
     ]
     export_df.to_csv(OUTPUT_CSV, index=False)
     print(f"Wrote results to {OUTPUT_CSV}")
-
-    plot_results(results_df, OUTPUT_PLOT)
-    print(f"Wrote plot to {OUTPUT_PLOT}")
 
 
 if __name__ == "__main__":

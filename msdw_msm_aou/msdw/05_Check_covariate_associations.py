@@ -5,24 +5,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 
 from utils import (
-    PUBLICATION_COLORS,
     add_fdr_columns,
     apply_display_names,
-    apply_publication_style,
-    compact_legend_kwargs,
     condition_sort_key,
-    display_condition_name,
-    display_subset_name,
-    forest_disease_order,
     format_count_column,
     format_estimate_ci_column,
     format_number_column,
@@ -33,15 +23,12 @@ from utils import (
     load_case_control_outcomes,
     random_effects_meta_analysis,
     rename_publication_columns,
-    report_plot_path,
     report_table_path,
-    save_figure,
     zscore_series,
 )
 
 
 OUTPUT_CSV = report_table_path("05_covariate_regressions.csv")
-OUTPUT_PLOT = report_plot_path("05_covariate_regression_overall.png")
 MIN_N = 30
 OUTCOMES = [
     "total_hpo_pct",
@@ -49,27 +36,7 @@ OUTCOMES = [
     "overall_pct",
     "cci_comorbidity_only",
 ]
-PLOT_OUTCOMES = [
-    "overall_pct",
-    "cci_comorbidity_only",
-]
-OUTCOME_LABELS = {
-    "total_hpo_pct": "HPO phenotype burden",
-    "total_util_pct": "Healthcare utilization burden",
-    "overall_pct": "Composite burden",
-    "cci_comorbidity_only": "General comorbidity burden",
-}
 SUBSET_ORDER = ["all_controls", "matched_controls", "cases"]
-PLOT_SUBSET_ORDER = ["cases", "all_controls"]
-PLOT_SUBSET_LABELS = {
-    "all_controls": "Controls",
-    "cases": "Cases",
-}
-SUBSET_COLORS = {
-    "all_controls": PUBLICATION_COLORS["control"],
-    "matched_controls": "#76B7B2",
-    "cases": PUBLICATION_COLORS["case"],
-}
 SUBSET_SELECTORS = {
     "all_controls": lambda df: df[df["status"] == 0].copy(),
     "matched_controls": lambda df: df[(df["status"] == 0) & (df["in_matched_cohort"])].copy(),
@@ -91,8 +58,6 @@ RESULT_COLUMNS = [
     "q_stat",
 ]
 
-apply_publication_style()
-
 
 def load_covariates() -> pd.DataFrame:
     print("Loading covariates...")
@@ -107,7 +72,7 @@ def fit_ols(y: pd.Series, X: pd.DataFrame, min_n: int):
         return None, 0
 
     X = X.loc[:, X.nunique(dropna=False) > 1]
-    if "covariate_z" not in X.columns:
+    if "prediction_z" not in X.columns:
         return None, len(y)
 
     X = sm.add_constant(X, has_constant="add").astype(float)
@@ -132,7 +97,7 @@ def run_per_disease_regression(
             continue
 
         x_parts = [
-            zscore_series(disease_df[outcome], ddof=0).rename("covariate_z"),
+            zscore_series(disease_df["Predicted"], ddof=0).rename("prediction_z"),
             zscore_series(disease_df["age"], ddof=0).rename("age_z"),
             disease_df[["is_female"]].apply(pd.to_numeric, errors="coerce"),
             zscore_series(disease_df["years_followed"], ddof=0).rename("years_followed_z"),
@@ -142,22 +107,22 @@ def run_per_disease_regression(
                 zscore_series(disease_df["cci_comorbidity_only"], ddof=0).rename("cci_z")
             )
 
-        y = zscore_series(disease_df["Predicted"], ddof=0).rename("prediction_z")
+        y = zscore_series(disease_df[outcome], ddof=0).rename("outcome_z")
         X = pd.concat(x_parts, axis=1)
         model, n_obs = fit_ols(y, X, min_n)
         if model is None:
             continue
 
-        conf = model.conf_int().loc["covariate_z"]
+        conf = model.conf_int().loc["prediction_z"]
         results.append(
             {
                 "Condition": condition,
                 "subset": subset_name,
                 "outcome": outcome,
                 "n": n_obs,
-                "coef": model.params["covariate_z"],
-                "std_error": model.bse["covariate_z"],
-                "p_value": model.pvalues["covariate_z"],
+                "coef": model.params["prediction_z"],
+                "std_error": model.bse["prediction_z"],
+                "p_value": model.pvalues["prediction_z"],
                 "ci_lower": conf[0],
                 "ci_upper": conf[1],
             }
@@ -181,137 +146,9 @@ def run_pooled_meta_analysis(
     )
 
 
-def plot_regression_grid(
-    results_df: pd.DataFrame,
-    outcomes: list[str],
-    outcome_labels: dict[str, str],
-    output_path: Path,
-) -> None:
-    if results_df.empty:
-        return
-
-    shared_order = forest_disease_order(results_df["Condition"].unique())
-    plot_items: list[tuple[str, pd.DataFrame | None, list[str] | None]] = []
-    max_len = 0
-    for outcome in outcomes:
-        plot_df = results_df[results_df["outcome"] == outcome].copy()
-        if plot_df.empty:
-            plot_items.append((outcome, None, None))
-            continue
-
-        order = shared_order
-
-        max_len = max(max_len, len(order))
-        plot_items.append((outcome, plot_df, order))
-
-    n_panels = len(plot_items)
-    n_cols = 2 if n_panels > 1 else 1
-    n_rows = int(np.ceil(n_panels / n_cols))
-    fig_height = max(4.8 * n_rows, 0.40 * max_len * n_rows)
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(14, fig_height), sharex=False, sharey=True)
-    axes = np.atleast_1d(axes).ravel()
-
-    if len(PLOT_SUBSET_ORDER) == 1:
-        offsets = {PLOT_SUBSET_ORDER[0]: 0.0}
-    else:
-        offsets = {
-            subset: np.linspace(0.14, -0.14, len(PLOT_SUBSET_ORDER))[idx]
-            for idx, subset in enumerate(PLOT_SUBSET_ORDER)
-        }
-
-    for ax_idx, (ax, (outcome, plot_df, order)) in enumerate(zip(axes, plot_items)):
-        outcome_label = outcome_labels.get(outcome, outcome)
-        if plot_df is None or order is None:
-            ax.axis("off")
-            ax.text(
-                0.5,
-                0.5,
-                f"No data for {outcome_label}",
-                ha="center",
-                va="center",
-                transform=ax.transAxes,
-            )
-            continue
-
-        y_base = np.arange(len(order))
-        for subset in PLOT_SUBSET_ORDER:
-            subset_df = plot_df[plot_df["subset"] == subset].set_index("Condition")
-            coefs = []
-            lowers = []
-            uppers = []
-            for condition in order:
-                if condition in subset_df.index:
-                    row = subset_df.loc[condition]
-                    coefs.append(row["coef"])
-                    lowers.append(row["ci_lower"])
-                    uppers.append(row["ci_upper"])
-                else:
-                    coefs.append(np.nan)
-                    lowers.append(np.nan)
-                    uppers.append(np.nan)
-
-            coef_arr = np.array(coefs, dtype=float)
-            low_arr = np.array(lowers, dtype=float)
-            up_arr = np.array(uppers, dtype=float)
-            xerr = np.vstack([coef_arr - low_arr, up_arr - coef_arr])
-
-            ax.errorbar(
-                coef_arr,
-                y_base + offsets[subset],
-                xerr=xerr,
-                fmt="o",
-                color=SUBSET_COLORS[subset],
-                ecolor=SUBSET_COLORS[subset],
-                elinewidth=1.3,
-                capsize=0,
-                label=PLOT_SUBSET_LABELS.get(subset, display_subset_name(subset)),
-            )
-
-            if "q_value" in subset_df.columns:
-                for j, condition in enumerate(order):
-                    if condition in subset_df.index:
-                        row = subset_df.loc[condition]
-                        qval = row["q_value"] if "q_value" in row.index else np.nan
-                        if pd.notna(qval) and qval < 0.05 and pd.notna(row["ci_upper"]):
-                            ax.annotate(
-                                '*',
-                                xy=(row["ci_upper"], j + offsets[subset]),
-                                xytext=(2, 0),
-                                textcoords='offset points',
-                                color=SUBSET_COLORS[subset],
-                                va='center',
-                                ha='left',
-                            )
-
-        ax.axvline(0, color="black", linestyle="--", linewidth=1)
-        ax.set_yticks(y_base)
-        if ax_idx % n_cols == 0:
-            ax.set_yticklabels(
-                [
-                    "Meta-analysis" if condition == "ALL" else display_condition_name(condition)
-                    for condition in order
-                ]
-            )
-        else:
-            ax.tick_params(labelleft=False)
-        ax.set_xlabel("Standardized β for predicted expressivity (95% CI)")
-        ax.set_title(outcome_label)
-        ax.grid(axis="x", linestyle="--", alpha=0.3)
-        ax.legend(
-            **compact_legend_kwargs(loc="upper right"),
-        )
-
-    for ax in axes[n_panels:]:
-        ax.axis("off")
-
-    fig.tight_layout()
-    save_figure(fig, output_path, dpi=300)
-    plt.close(fig)
-
-
 def main() -> None:
     covariates = load_covariates()
-    prediction_files = iter_prediction_files()
+    prediction_files = [p for p in iter_prediction_files() if "reg_logistic" in p.name]
     print(f"Found {len(prediction_files)} prediction files.")
 
     per_disease_results = []
@@ -435,10 +272,7 @@ def main() -> None:
     export_df = export_df[[c for c in ordered_cols if c in export_df.columns]]
     export_df = rename_publication_columns(export_df)
     export_df.to_csv(OUTPUT_CSV, index=False)
-    plot_regression_grid(results_df, PLOT_OUTCOMES, OUTCOME_LABELS, OUTPUT_PLOT)
-
     print(f"Wrote results to {OUTPUT_CSV}")
-    print(f"Wrote plot to {OUTPUT_PLOT}")
 
 
 if __name__ == "__main__":
